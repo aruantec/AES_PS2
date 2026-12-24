@@ -2385,8 +2385,14 @@ fn interlocked_read_resumes_at_vu0_end_inside_the_service_interval() {
 fn vu1_runs_beside_the_ee_while_the_ee_polls() {
     fn run(threaded: bool) -> (Vec<u8>, bool, u32, u32, u64) {
         let mut p = Ps2::new();
-        p.vu_overlap = threaded;
-        p.vu_iop_overlap = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            p.vu_overlap = threaded;
+            p.vu_iop_overlap = false;
+        }
+        // Portable execution still checks polling and deterministic state.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = threaded;
         const PAIRS: usize = 1500;
         assert!((PAIRS + 1) * 8 <= p.bus.vu1.micro.len());
         for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(PAIRS).enumerate() {
