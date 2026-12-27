@@ -78,12 +78,15 @@ pub(super) struct Direct {
     sets: [Option<Box<Set>>; 2],
     /// Who asks the RAM for news.
     id: u64,
+    /// Last validated key for each mode. Avoid comparing the full key when
+    /// consecutive chains reuse the same direct mapping.
+    keys: [Option<Key>; 2],
 }
 
 impl Direct {
     pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { sets: [None, None], id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+        Self { sets: [None, None], id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), keys: [None, None] }
     }
 
     /// The tables for a chain about to run.
@@ -91,10 +94,12 @@ impl Direct {
         if !ram.newly_protected(self.id, |page| for set in self.sets.iter_mut().flatten() { set.guard(page); }) {
             for set in self.sets.iter_mut().flatten() { set.clear(); }
         }
-        let set = self.sets[(key.segments == 0xff) as usize].get_or_insert_with(|| Box::new(Set::new()));
-        if set.key != key {
+        let index = (key.segments == 0xff) as usize;
+        let set = self.sets[index].get_or_insert_with(|| Box::new(Set::new()));
+        if self.keys[index] != Some(key) {
             set.clear();
             set.key = key;
+            self.keys[index] = Some(key);
         }
         set
     }

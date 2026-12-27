@@ -1124,24 +1124,45 @@ impl Vif {
     /// the lanes it protects, and the written words (bit k = word k).
     /// Rows from `count` on are never read (the write cycle is shorter).
     fn mask_rows(&self, count: u32) -> [(u128, u128, u128, u64); 4] {
-        std::array::from_fn(|row| {
-            let (mut take, mut fill, mut hold, mut words) = (0, 0, 0, 0);
-            if row as u32 >= count { return (take, fill, hold, words); }
+        let mut rows = [(0u128, 0u128, 0u128, 0u64); 4];
+        let active = count.min(4) as usize;
+        for row in 0..active.min(3) {
+            let mut take = 0u128;
+            let mut fill = 0u128;
+            let mut hold = 0u128;
+            let mut words = 0u64;
+            let selectors = (self.mask >> (row * 8)) & 0xff;
             for j in 0..4 {
                 let lane = (u32::MAX as u128) << (32 * j);
-                match (self.mask >> ((row * 4 + j) * 2)) & 3 {
+                match (selectors >> (j * 2)) & 3 {
                     0 => take |= lane,
                     1 => fill |= (self.r[j] as u128) << (32 * j),
                     2 => fill |= (self.c[row] as u128) << (32 * j),
-                    _ => {
-                        hold |= lane;
-                        continue;
-                    }
+                    _ => { hold |= lane; continue; }
                 }
                 words |= 1 << j;
             }
-            (take, fill, hold, words)
-        })
+            rows[row] = (take, fill, hold, words);
+        }
+        if active == 4 {
+            let selectors = (self.mask >> 24) & 0xff;
+            let mut take = 0u128;
+            let mut fill = 0u128;
+            let mut hold = 0u128;
+            let mut words = 0u64;
+            for j in 0..4 {
+                let lane = (u32::MAX as u128) << (32 * j);
+                match (selectors >> (j * 2)) & 3 {
+                    0 => take |= lane,
+                    1 => fill |= (self.r[j] as u128) << (32 * j),
+                    2 => fill |= (self.c[3] as u128) << (32 * j),
+                    _ => { hold |= lane; continue; }
+                }
+                words |= 1 << j;
+            }
+            rows[3] = (take, fill, hold, words);
+        }
+        rows
     }
 
     /// Any other format in normal / offset / difference mode with
