@@ -98,6 +98,12 @@ impl Qw {
         self.q.extend_from_slice(block);
     }
 
+    /// Transfers the backing allocation when the complete queue starts at
+    /// the front. The caller leaves this queue empty and reusable.
+    pub(crate) fn take_owned(&mut self) -> Option<Vec<[u32; 4]>> {
+        (self.head == 0).then(|| std::mem::take(&mut self.q))
+    }
+
     pub fn reserve(&mut self, n: usize) {
         if self.head > 0 && self.q.len() + n > self.q.capacity() {
             self.compact();
@@ -878,5 +884,29 @@ impl GifUnit {
         }
         self.slice = r.u32()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Qw;
+
+    #[test]
+    fn queue_ownership_transfer_preserves_only_front_aligned_contents() {
+        let packet = [[1, 2, 3, 4], [5, 6, 7, 8]];
+        let mut q = Qw::new();
+        q.push_slice(&packet);
+        let owned = q.take_owned().unwrap();
+        assert_eq!(owned, packet);
+        assert!(q.is_empty());
+        q.push_back([9, 10, 11, 12]);
+        assert_eq!(q.as_slice(), &[[9, 10, 11, 12]]);
+
+        q.clear();
+        q.push_back([0, 0, 0, 0]);
+        q.push_slice(&packet);
+        q.drain_front(1);
+        assert!(q.take_owned().is_none());
+        assert_eq!(q.as_slice(), &packet);
     }
 }

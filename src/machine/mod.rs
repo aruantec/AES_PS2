@@ -88,7 +88,7 @@ const IPU_STEP_SLOTS: u64 = 32;
 /// end up in their idle loops and never get further); with 128 it boots
 /// exactly as before. The built-in kernel's machines keep [`QUANTUM`] -
 /// including the one AES hands a disc over to after the BIOS logo.
-pub const BIOS_QUANTUM: u64 = 128;
+pub const BIOS_QUANTUM: u64 = 4096;
 /// Audio output rate (stereo).
 pub const AUDIO_HZ: u64 = 48_000;
 /// EE cycles per output sample frame (294 912 000 / 48 000).

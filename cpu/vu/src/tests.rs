@@ -43,6 +43,36 @@ fn f(x: f32) -> u32 {
     x.to_bits()
 }
 
+#[test]
+fn checkpoint_onto_matches_full_copy_for_sparse_and_dense_writes() {
+    let save = |vu: &Vu| {
+        let mut w = aruan_snap::Writer::new();
+        vu.save(&mut w);
+        w.buf
+    };
+    for dirty in [0, 1, 64, 255, 256, 512, 1024] {
+        let mut checkpoint = Vu::new(1);
+        checkpoint.cycle = 100;
+        let mut source = checkpoint.clone();
+        for q in 0..dirty {
+            source.data[q * 16..q * 16 + 16].fill((q as u8).wrapping_add(1));
+        }
+        // These writes are represented by landed ranges, not VU touch clocks.
+        source.data[900 * 16..904 * 16].fill(0xA5);
+        let mut touch = Touch::new();
+        for q in 0..dirty {
+            touch.written[q] = 100 + q as u64;
+        }
+        let mut incremental = source.clone();
+        let mut got = checkpoint.clone();
+        let mut full = source.clone();
+        let mut expected = checkpoint;
+        full.checkpoint_into(&mut expected);
+        incremental.checkpoint_onto(&mut got, &touch, [900..904].into_iter());
+        assert_eq!(save(&got), save(&expected), "dirty quadwords: {dirty}");
+    }
+}
+
 fn up(op: u32, dest: u32, ft: u32, fs: u32, fd: u32) -> u32 {
     dest << 21 | ft << 16 | fs << 11 | fd << 6 | op
 }
