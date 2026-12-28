@@ -250,3 +250,26 @@ fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2
     }
 }
 //>writes
+
+// With 8x scaled-only tiles, each 64-lane subtile owns one native pixel.
+// Keep the scale literal through setup, address calculations and shading.
+@compute @workgroup_size(64)
+fn rectangles8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    draw_subtile(wg.x + wg.y * nw.x, li, true, true, 0u, true, 8u);
+}
+
+@compute @workgroup_size(64)
+fn draw8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    draw_subtile(wg.x + wg.y * nw.x, li, false, false, 0u, true, 8u);
+}
+
+// Broad always takes the direct walk, so the four subtiles never share
+// the candidate mask or enter the workgroup barriers used by draw8.
+@compute @workgroup_size(256)
+fn broad8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+    @builtin(local_invocation_index) li: u32) {
+    let group = (wg.x + wg.y * nw.x) * 4u + (li >> 6u);
+    draw_subtile(group, li & 63u, false, true, 0u, true, 8u);
+}

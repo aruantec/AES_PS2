@@ -173,6 +173,7 @@ pub struct Core {
     k_fork: wgpu::ComputePipeline,
     /// Rectangles, draw, broad and effect for the sample planes.
     scaled: [wgpu::ComputePipeline; 4],
+    scaled8: [wgpu::ComputePipeline; 3],
     k_pcrtc: wgpu::ComputePipeline,
     k_deint: wgpu::ComputePipeline,
     k_resample: wgpu::ComputePipeline,
@@ -628,6 +629,7 @@ impl Core {
         // With roughly the seconds each of them takes.
         let kernels = [
             (fine, "rectangles", 1.5), (fine, "draw", 4.5), (fine, "broad", 4.5), (fine, "effect", 4.5),
+            (fine, "rectangles8", 1.5), (fine, "draw8", 4.5), (fine, "broad8", 4.5),
             (draw, "rectangles", 2.0), (draw, "draw", 9.5), (draw, "broad", 9.0), (draw, "effect", 9.5),
             (draw, "clut", 0.1), (draw, "upload", 0.1), (draw, "copy", 0.3), (draw, "expand", 0.1), (draw, "reduce", 0.1), (draw, "fork", 0.1),
             (present, "pcrtc", 0.2), (present, "deint", 0.1), (present, "resample", 0.1), (present, "post", 0.1),
@@ -635,6 +637,7 @@ impl Core {
         progress::expect(kernels.iter().map(|k| k.2).sum::<f32>() + if hardware { 3.0 + 9.5 } else { 0.0 }
             + if rasterizer { canvas::Programs::weight() } else { 0.0 });
         let (surfaces, canvas, triangles, [s0, s1, s2, s3, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
+        let (surfaces, canvas, triangles, [s0, s1, s2, s3, rect8, draw8, broad8, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
             k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
             let programs = s.spawn(|| hardware.then(|| progress::make(3.0, || surfaces::Programs::new(&device,&draw_bgl,&draw_layout,&scaled_module,cache.as_ref()))));
             let canvas = s.spawn(|| rasterizer.then(|| canvas::Programs::new(&device, &draw_bgl, &scaled_module, canvas_src(), cache.clone())));
@@ -695,6 +698,7 @@ impl Core {
             k_reduce,
             k_fork,
             scaled: [s0, s1, s2, s3],
+            scaled8: [rect8, draw8, broad8],
             k_pcrtc,
             k_deint,
             k_resample,
@@ -1270,7 +1274,16 @@ impl GsGpu {
         self.core.queue.submit([enc.finish()]);
     }
 
-    fn pipeline(&self, k: Kernel, scale: u32) -> &wgpu::ComputePipeline {
+    fn pipeline(&self, k: Kernel, scale: u32, tile8: bool) -> &wgpu::ComputePipeline {
+        if tile8 {
+            let [rect, draw, broad] = &self.core.scaled8;
+            return match k {
+                Kernel::Rect => rect,
+                Kernel::Draw => draw,
+                Kernel::Broad => broad,
+                _ => unreachable!("only tile kernels have an 8x pipeline"),
+            };
+        }
         if self.rec.scaled_only && scale > 1 {
             let [rect, draw, broad, effect] = &self.core.scaled;
             match k { Kernel::Rect => return rect, Kernel::Draw => return draw, Kernel::Broad => return broad, Kernel::Effect => return effect, _ => {} }
@@ -1300,6 +1313,15 @@ impl GsGpu {
             if groups == 0 {
                 continue;
             }
+            let specialized = if self.rec.scaled_only && scale == 8
+                && matches!(kern, Kernel::Rect | Kernel::Draw | Kernel::Broad)
+            {
+                self.rec.ops[i].tile_groups_8x()
+            } else {
+                None
+            };
+            let groups = specialized.unwrap_or(groups);
+            let key = (kern, scale, specialized.is_some());
             let tag = if scale>1 && matches!(kern,Kernel::Draw|Kernel::Rect) {self.rec.ops[i].p[15]} else {0};
             if matches!(kern, Kernel::Fetch | Kernel::Carry | Kernel::Mesh) {
                 drop(compute.take());
@@ -1367,9 +1389,9 @@ impl GsGpu {
             if let Some(program) = self.core.surfaces.as_ref().and_then(|s| s.specialized(tag)) {
                 pass.set_pipeline(program);
                 last=None;
-            } else if last != Some(kern) {
-                pass.set_pipeline(self.pipeline(kern, scale));
-                last = Some(kern);
+            } else if last != Some(key) {
+                pass.set_pipeline(self.pipeline(kern, scale, specialized.is_some()));
+                last = Some(key);
             }
             pass.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
             let gx = groups.min(32768);

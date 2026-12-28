@@ -141,6 +141,22 @@ pub struct Op {
     pub groups: u32,
 }
 
+impl Op {
+    /// Return the dispatch count only for ordinary scaled-only 8x tiles.
+    /// Surface programs reuse the tile opcodes with different parameters.
+    pub(super) fn tile_groups_8x(&self) -> Option<u32> {
+        if self.p[1] != 8 || self.p[2] != PASS_SCALED || self.p[15] != 0 {
+            return None;
+        }
+        match self.kernel {
+            Kernel::Rect | Kernel::Draw => Some(self.groups),
+            // Each tile has 64 subtiles, four per 256-lane workgroup.
+            Kernel::Broad => Some(self.groups / 4),
+            _ => None,
+        }
+    }
+}
+
 /// The parts of a word a storage mode touches (see [`Pages`]): bits 0-23,
 /// 24-27 and 28-31. A 24-bit frame or Z buffer leaves the upper byte alone,
 /// where games keep PSMT8H / PSMT4HL / PSMT4HH textures.
@@ -2570,5 +2586,34 @@ fn upper_byte_textures_are_apart_from_the_24_bit_buffers_below() {
         if other.is_some() { assert!(native(&rec, 2)); }
         assert!(!native(&rec, last), "{psm:#x}: drawn over in 32 bits");
         assert!(rec.stat_batches >= 3);
+    }
+}
+
+#[test]
+fn scaled_tile_dispatch_keeps_special_passes_generic() {
+    let mut op = Op { kernel: Kernel::Broad, p: [0; 16], groups: 3 * 64 };
+    op.p[2] = PASS_SCALED;
+    op.p[3] = 3;
+    for scale in 1..8 {
+        op.p[1] = scale;
+        assert_eq!(op.tile_groups_8x(), None);
+    }
+    op.p[1] = 8;
+    assert_eq!(op.tile_groups_8x(), Some(48));
+    for pass in [PASS_NATIVE, PASS_BOTH] {
+        op.p[2] = pass;
+        assert_eq!(op.tile_groups_8x(), None);
+    }
+    op.p[2] = PASS_SCALED;
+    for kernel in [Kernel::Effect, Kernel::Triangles, Kernel::Upload, Kernel::Copy] {
+        op.kernel = kernel;
+        assert_eq!(op.tile_groups_8x(), None);
+    }
+    for kernel in [Kernel::Draw, Kernel::Rect] {
+        op.kernel = kernel;
+        op.p[15] = 0;
+        assert_eq!(op.tile_groups_8x(), Some(192));
+        op.p[15] = super::surfaces::LAYER;
+        assert_eq!(op.tile_groups_8x(), None);
     }
 }

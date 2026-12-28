@@ -1354,7 +1354,6 @@ fn covers(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) ->
         || native.x > (hi & 65535u) || native.y > (hi >> 16u) {
         return false;
     }
-    C = pw(1u) * CW;
     let k = i32(g_k);
     let x = i32(X);
     let y = i32(Y);
@@ -1397,6 +1396,7 @@ fn covers(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) ->
 //<writes
 // The costly half: draws the sample of the primitive `covers` selected.
 fn paint(X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
+    C = pw(1u) * CW;
     let k = i32(g_k);
     let kind = pw(0u);
     let x = i32(X);
@@ -1643,6 +1643,11 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
     let scaled = pass_ == 1u || (pass_ == 2u && wg >= tiles);
     let k = select(1u, opw(1u), scaled);
     let group = select(wg, wg - tiles, scaled && pass_ == 2u);
+    draw_subtile(group, li, rect, step, planes, scaled, k);
+}
+
+fn draw_subtile(group: u32, li: u32, rect: bool, step: bool, planes: u32, scaled: bool, k: u32) {
+    let tiles = opw(3u);
     let t = group / (k * k);
     if t >= tiles {
         return;
