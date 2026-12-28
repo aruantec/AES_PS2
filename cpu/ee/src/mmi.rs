@@ -263,7 +263,7 @@ impl Ee {
             // ---- funnel shift: (rs:rt) >> SA bits, low 128 bits ----
             // Assumption: SA values above 127 use their low 7 bits.
             Qfsrv => {
-                let n = self.r.sa & 127;
+                let n = (self.r.sa & 15) * 8;
                 if n == 0 {
                     t
                 } else {
@@ -386,7 +386,9 @@ impl Ee {
                 for k in 0..4 {
                     let (qq, rr) = div_s32(w(s, k) as i32, dv);
                     q[k] = qq;
-                    r[k] = rr as i16 as i32 as u32;
+                    // DIV's zero-divisor remainder is the full dividend; the
+                    // EE keeps that word in HI instead of narrowing it.
+                    r[k] = rr as u32;
                 }
                 self.r.lo = from_w(q);
                 self.r.hi = from_w(r);
@@ -420,11 +422,11 @@ impl Ee {
                 self.r.set_gpr128(rd, from_w([l[0], hh[0], l[2], hh[2]]));
             }
             // Horizontal: pair sums (PHMADH) / odd minus even (PHMSBH) in
-            // LO.w0, HI.w0, LO.w2, HI.w2. Assumption: LO / HI words 1 and 3
-            // are unchanged.
+            // LO.w0, HI.w0, LO.w2, HI.w2; the unused words are cleared by
+            // the instruction rather than retaining the old HILO contents.
             Phmadh | Phmsbh => {
-                let mut l = [w(lo, 0), w(lo, 1), w(lo, 2), w(lo, 3)];
-                let mut hh = [w(hi, 0), w(hi, 1), w(hi, 2), w(hi, 3)];
+                let mut l = [0; 4];
+                let mut hh = [0; 4];
                 let pr = |k: usize| (h(s, k) as i16 as i32).wrapping_mul(h(t, k) as i16 as i32);
                 let f = |k: usize| -> u32 {
                     if i.op == Phmadh {
@@ -434,9 +436,20 @@ impl Ee {
                     }
                 };
                 l[0] = f(0);
+                // Both horizontal forms preserve a companion value in each
+                // accumulator's high word: PHMADH keeps the odd product,
+                // while PHMSBH stores its one's complement.
+                let companion = |k: usize| {
+                    let product = pr(k) as u32;
+                    if i.op == Phmadh { product } else { !product }
+                };
+                l[1] = companion(1);
                 hh[0] = f(2);
+                hh[1] = companion(3);
                 l[2] = f(4);
+                l[3] = companion(5);
                 hh[2] = f(6);
+                hh[3] = companion(7);
                 self.r.lo = from_w(l);
                 self.r.hi = from_w(hh);
                 self.r.set_gpr128(rd, from_w([l[0], hh[0], l[2], hh[2]]));

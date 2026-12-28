@@ -24,7 +24,7 @@
 
 use aruan_snap::{Reader, Writer};
 use aruanps2_ee::{EeBus, EeRegs};
-use aruanps2_vu::{Vu, VuHost};
+use aruanps2_vu::{Vu, VuHost, VuStop};
 
 use crate::bios::{Side, Traffic};
 use crate::cdvd::Cdvd;
@@ -333,11 +333,22 @@ pub struct Bus {
     /// while a program runs there.
     #[cfg(target_arch = "x86_64")]
     pub(crate) vu1_ahead: Option<Box<crate::vujit::Ahead>>,
+    /// VIF1's data, VU1 and the GIF's packets on a thread of their own
+    /// ([`crate::pipe`]); `vu1` is then a stand-in that never runs.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) pipe: Option<Box<crate::pipe::Pipe>>,
     /// VU1 ran on to its program's end while it held VIF1: the clock of that
     /// end and the pair it left. Until then the unit reads as running.
     pub(crate) vu1_end: Option<(u64, u32)>,
     /// The clock of the instruction the EE is stepping through.
     pub(crate) ee_now: u64,
+    /// The clock of the first instruction of a block of compiled EE code that
+    /// meets VU0.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) block_clock: u64,
+    /// VU0's compiled programs.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) vu0_jit: crate::vujit::Cache,
     /// Stop reasons per VU (`VPU_STOP_*`), shown in VPU-STAT.
     pub vpu_stop: [u8; 2],
     pub cmsar1: u32,
@@ -370,6 +381,41 @@ pub struct Bus {
     /// addresses (observed: the boot ROM's menu polls the disc type at
     /// 0x1F40_200F from the EE).
     pub cdvd: Cdvd,
+}
+
+/// Takes VU1 back from whichever thread it is on.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct Recall<'a> {
+    pub now: u64,
+    pub ahead: Option<&'a mut crate::vujit::Ahead>,
+    pub pipe: Option<&'a mut crate::pipe::Pipe>,
+    pub home: crate::pipe::Home<'a>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Recall<'_> {
+    pub fn run(&mut self, vu1: &mut Vu) {
+        let h = &mut self.home;
+        if let Some(p) = &mut self.pipe {
+            p.release(self.now, vu1, crate::pipe::Home {
+                vif1: h.vif1, gif: h.gif, gs: h.gs, dmac: h.dmac, generation: h.generation });
+        }
+        if let Some(a) = &mut self.ahead { a.force_join(vu1, h.vif1); }
+    }
+}
+
+/// A [`Recall`] with the parts of the bus `$b` besides the VUs.
+#[cfg(target_arch = "x86_64")]
+macro_rules! recall {
+    ($b:expr, $generation:expr) => {
+        $crate::bus::Recall {
+            now: $b.now.max($b.ee_now),
+            ahead: $b.vu1_ahead.as_deref_mut(),
+            pipe: $b.pipe.as_deref_mut(),
+            home: $crate::pipe::Home {
+                vif1: &mut $b.vif1, gif: &mut $b.gif, gs: &mut $b.gs, dmac: &mut $b.dmac, generation: $generation },
+        }
+    };
 }
 
 /// VU0's view of the rest of the machine (macro mode and micro mode):
@@ -439,8 +485,14 @@ impl Bus {
             vu1: Vu::new(1),
             #[cfg(target_arch = "x86_64")]
             vu1_ahead: None,
+            #[cfg(target_arch = "x86_64")]
+            pipe: None,
             vu1_end: None,
             ee_now: 0,
+            #[cfg(target_arch = "x86_64")]
+            block_clock: 0,
+            #[cfg(target_arch = "x86_64")]
+            vu0_jit: crate::vujit::Cache::new(),
             vpu_stop: [0; 2],
             cmsar1: 0,
             sif: Sif::new(),
@@ -473,6 +525,34 @@ impl Bus {
     fn hw_raw_write32(&mut self, addr: u32, v: u32) {
         let o = (addr & 0xFFFC) as usize;
         self.hw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// VU1 and what belongs to it are on the pipe's thread.
+    #[inline]
+    pub(crate) fn piped(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return self.pipe.as_ref().is_some_and(|p| p.on);
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// See the pipe's own.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) fn unpipe(&mut self) {}
+
+    /// The EE's clock as far as the bus knows it.
+    #[inline]
+    pub(crate) fn clock(&self) -> u64 { self.now.max(self.ee_now) }
+
+    /// A register of VIF1 while its stream is followed ahead of the EE.
+    #[cfg(target_arch = "x86_64")]
+    fn vif1_ahead(&mut self, off: u32) -> u32 {
+        // What only the data sets is where the data is.
+        if matches!(off & 0x3F0, vif::R_MASK | vif::R_R0..=0x170) { self.unpipe(); }
+        let v = self.vif1.read(off);
+        let decoding = off & 0x3F0 == vif::R_STAT && v & vif::STAT_VPS == 0
+            && self.pipe.as_ref().is_some_and(|p| p.on && p.decoding(self.clock()));
+        if decoding { v | vif::STAT_VPS } else { v }
     }
 
     /// VU1 kicked packets the machine has not queued yet. The GIF's
@@ -514,6 +594,8 @@ impl Bus {
                 self.gif.read(a)
             }
             0x1000_3800..=0x1000_3BFF => self.vif0.read(a - vif::VIF0_REGS),
+            #[cfg(target_arch = "x86_64")]
+            0x1000_3C00..=0x1000_3FFF if self.piped() => self.vif1_ahead(a - vif::VIF1_REGS),
             0x1000_3C00..=0x1000_3FFF => self.vif1.read(a - vif::VIF1_REGS),
             0x1000_4000..=0x1000_7FFF => 0,
             0x1000_8000..=0x1000_E0FF => self.dmac.read(a),
@@ -545,7 +627,11 @@ impl Bus {
             }
         }
         match a {
-            0x1000_0000..=0x1000_1FFF => self.timers.write(a, v),
+            0x1000_0000..=0x1000_1FFF => {
+                self.timers.write(a, v);
+                // Recompute the CPU deadline after programming a timer.
+                self.kick = true;
+            }
             0x1000_2000..=0x1000_203F => {
                 if a & 4 == 0 && self.ipu.write((a >> 4) & 3, v) {
                     self.intc.raise(intc::INT_IPU);
@@ -554,6 +640,7 @@ impl Bus {
             }
             0x1000_3000..=0x1000_37FF => {
                 self.deliver_kicks();
+                if a & !0xF == gif::GIF_CTRL && v & gif::CTRL_RST != 0 { self.unpipe(); }
                 self.gif.write(a, v);
                 self.kick = true;
             }
@@ -562,13 +649,21 @@ impl Bus {
                 self.kick = true;
             }
             0x1000_3C00..=0x1000_3FFF => {
+                match (a - vif::VIF1_REGS) & 0x3F0 {
+                    vif::R_FBRST if v & vif::FBRST_RST == 0 => {}
+                    vif::R_STAT | vif::R_ERR | vif::R_MARK => {}
+                    _ => self.unpipe(),
+                }
                 self.vif1.write(a - vif::VIF1_REGS, v);
                 self.kick = true;
             }
             0x1000_4000..=0x1000_7FFF => {}
             0x1000_8000..=0x1000_E0FF | dmac::D_ENABLER | dmac::D_ENABLEW => {
+                let before = self.dmac.started();
                 if self.dmac.write(a, v) {
                     self.kick = true;
+                    let new = self.dmac.started() & !before;
+                    if new != 0 { self.keep_sources(new); }
                 }
             }
             intc::I_STAT | intc::I_MASK => self.intc.write(a, v),
@@ -602,7 +697,14 @@ impl Bus {
         let q: [u32; 4] = std::array::from_fn(|i| (v >> (32 * i)) as u32);
         match addr & !0xF {
             vif::VIF0_FIFO => self.vif0.push(q),
-            vif::VIF1_FIFO => self.vif1.push(q),
+            vif::VIF1_FIFO => {
+                self.vif1.push(q);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let now = self.clock();
+                    if let Some(p) = &mut self.pipe { p.pushed(now); }
+                }
+            }
             gif::GIF_FIFO => self.gif.p3.push_back(q),
             IPU_IN_FIFO => self.ipu_push(v),
             a => {
@@ -656,8 +758,9 @@ impl Bus {
 
     fn vu_mem(&mut self, addr: u32) -> Option<(&mut [u8], usize, Option<usize>)> {
         #[cfg(target_arch = "x86_64")]
-        if addr & 0xFFFF_8000 == VU1_MICRO && let Some(a) = &mut self.vu1_ahead {
-            a.force_join(&mut self.vu1, &mut self.vif1);
+        if addr & 0xFFFF_8000 == VU1_MICRO {
+            self.unpipe();
+            if let Some(a) = &mut self.vu1_ahead { a.force_join(&mut self.vu1, &mut self.vif1); }
         }
         let o = (addr & 0x3FFF) as usize;
         Some(match addr & 0xFFFF_C000 {
@@ -819,6 +922,7 @@ impl Bus {
                 let n = v.len().min(8 - o);
                 b[o..o + n].copy_from_slice(&v[..n]);
                 let x = u64::from_le_bytes(b);
+                if off & !0xF == crate::gs::regs::P_CSR && x & crate::gs::CSR_RESET != 0 { self.unpipe(); }
                 match (v.len(), o) {
                     (n, 0) if n >= 8 => self.gs.priv_write(off, x),
                     (_, 4) => self.gs.priv_write(off & !7 | 4, x >> 32),
@@ -861,6 +965,7 @@ impl Bus {
         for (k, w) in q.iter().enumerate() {
             b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
         }
+        self.dcache.now = self.clock();
         self.dcache.sif0(a & RAM_MASK & !0xF, &b, &self.ram)
     }
 
@@ -894,13 +999,20 @@ impl Bus {
                 | ((s & VPU_STOP_T != 0) as u32) << 2
                 | ((s & VPU_STOP_F != 0) as u32) << 3
         };
+        #[cfg(target_arch = "x86_64")]
+        let ahead = self.pipe.as_ref().is_some_and(|p| p.on && p.busy(self.clock()));
+        #[cfg(not(target_arch = "x86_64"))]
+        let ahead = false;
         // VGW1 (bit 12): assumption, PATH1 data from XGKICK still queued.
         unit(&self.vu0, self.vpu_stop[0])
             | unit(&self.vu1, self.vpu_stop[1]) << 8
+            | (ahead as u32) << 8
             | (!self.gif.p1.is_empty() as u32) << 12
     }
 
     pub fn write_fbrst(&mut self, v: u32) {
+        let b = v >> 8;
+        if b & (FB_FB | FB_RS) != 0 || (b & FB_DE != 0, b & FB_TE != 0) != (self.vu1.de, self.vu1.te) { self.unpipe(); }
         // What VU1 kicked before it is stopped goes out.
         if v >> 8 & (FB_FB | FB_RS) != 0 { self.deliver_kicks(); }
         #[cfg(target_arch = "x86_64")]
@@ -923,10 +1035,79 @@ impl Bus {
             if b & FB_RS != 0 {
                 vu.reset();
                 self.vpu_stop[u] = 0;
+                vu.de = false;
+                vu.te = false;
+                continue;
             }
             vu.de = b & FB_DE != 0;
             vu.te = b & FB_TE != 0;
         }
+    }
+
+    /// Runs VU0's program for up to `budget` cycles.
+    pub(crate) fn issue_vu0(&mut self, budget: u64) -> VuStop {
+        #[cfg(target_arch = "x86_64")]
+        let away = self.piped() || self.vu1_ahead.as_ref().is_some_and(|a| a.out);
+        #[cfg(target_arch = "x86_64")]
+        let [vu0_generation, vu1_generation] = &mut self.micro_gen;
+        #[cfg(target_arch = "x86_64")]
+        let mut join = away.then(|| {
+            let mut recall = recall!(self, vu1_generation);
+            move |vu1: &mut Vu| recall.run(vu1)
+        });
+        #[cfg(target_arch = "x86_64")]
+        let join = join.as_mut().map(|j| j as &mut dyn FnMut(&mut Vu));
+        #[cfg(not(target_arch = "x86_64"))]
+        let join = None;
+        let mut host = Vu0Host { vu1: &mut self.vu1, join };
+        #[cfg(feature = "debug")]
+        if let Some(h) = &mut self.ram.debug { return h.run(&mut self.vu0, budget, &mut host); }
+        #[cfg(target_arch = "x86_64")]
+        let stop = self.vu0_jit.run_zero(&mut self.vu0, &mut host, budget, *vu0_generation);
+        #[cfg(not(target_arch = "x86_64"))]
+        let stop = self.vu0.run(budget, &mut host);
+        stop
+    }
+
+    /// The end of a program at a D or T bit shows in VPU-STAT and interrupts.
+    pub(crate) fn note_stop(&mut self, unit: usize, stop: VuStop) {
+        self.vpu_stop[unit] = match stop {
+            VuStop::DBit => VPU_STOP_D,
+            VuStop::TBit => VPU_STOP_T,
+            _ => return,
+        };
+        self.intc.raise([intc::INT_VU0, intc::INT_VU1][unit]);
+    }
+
+    /// The EE, at clock `to`, comes to an access to VU0: the program runs up
+    /// to there first. True when it is over.
+    pub(crate) fn follow_vu0(&mut self, to: u64) -> bool {
+        if self.vu0.running() && self.vu0.cycle < to {
+            self.ee_now = self.ee_now.max(to);
+            self.run_vu0(to);
+            if !self.vu0.running() && self.vu0.cycle < to { self.vu0.idle(to - self.vu0.cycle); }
+        }
+        !self.vu0.running()
+    }
+
+    /// The EE, at clock `now`, waits for the end of VU0's program, but not
+    /// past `limit`: the cycles that takes. None if it ended before `now`,
+    /// even in a stall that lasts longer.
+    pub(crate) fn await_vu0(&mut self, now: u64, limit: u64) -> u64 {
+        if self.follow_vu0(now) { return 0; }
+        if self.vu0.cycle < limit {
+            self.ee_now = self.ee_now.max(now);
+            self.run_vu0(limit);
+            if !self.vu0.running() && self.vu0.cycle < now { self.vu0.idle(now - self.vu0.cycle); }
+        }
+        self.vu0.cycle.min(limit).saturating_sub(now)
+    }
+
+    fn run_vu0(&mut self, to: u64) {
+        let stop = self.issue_vu0(to - self.vu0.cycle);
+        self.note_stop(0, stop);
+        // The interrupt has to be seen before the next instruction.
+        self.kick |= matches!(stop, VuStop::DBit | VuStop::TBit);
     }
 
     /// Brings VU0's clock up to the EE's (macro mode keeps pace with the
@@ -1021,8 +1202,17 @@ impl EeBus for Bus {
     fn cache_op(&mut self, op: u32, addr: u32) {
         // Index ops carry a virtual address (set / way bits only).
         if matches!(op, 0x14 | 0x16) || addr < RAM_WINDOW_END {
+            self.dcache.now = self.clock();
             self.dcache.cache_op(op, addr, &mut self.ram);
         }
+    }
+    #[inline(always)]
+    fn apart(&self) -> &[u32] { self.dcache.apart() }
+    fn load_under(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        addr < RAM_WINDOW_END && self.dcache.load(addr & RAM_MASK, out)
+    }
+    fn store_under(&mut self, addr: u32, v: &[u8]) -> bool {
+        addr < RAM_WINDOW_END && self.dcache.store(addr & RAM_MASK, v)
     }
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
@@ -1118,9 +1308,9 @@ impl EeBus for Bus {
         self.sync_vu0();
         let was = self.vu0.running();
         #[cfg(target_arch = "x86_64")]
-        let mut join = self.vu1_ahead.as_deref_mut().filter(|a| a.out).map(|a| {
-            let vif1 = &mut self.vif1;
-            move |vu1: &mut Vu| a.force_join(vu1, vif1)
+        let mut join = (self.piped() || self.vu1_ahead.as_ref().is_some_and(|a| a.out)).then(|| {
+            let mut recall = recall!(self, &mut self.micro_gen[1]);
+            move |vu1: &mut Vu| recall.run(vu1)
         });
         #[cfg(target_arch = "x86_64")]
         let join = join.as_mut().map(|j| j as &mut dyn FnMut(&mut Vu));
@@ -1130,9 +1320,9 @@ impl EeBus for Bus {
             .vu0
             .macro_op_with(op, &mut Vu0Host { vu1: &mut self.vu1, join });
         if !was && self.vu0.running() {
-            // VCALLMS / VCALLMSR: micro mode runs from the next slice.
+            // The program runs beside the EE from here on. The next
+            // transfer, or the end of the slice, brings it up to date.
             self.vpu_stop[0] = 0;
-            self.kick = true;
         }
         c
     }
@@ -1173,6 +1363,7 @@ impl EeBus for Bus {
             COP2_VPU_STAT => {}
             COP2_CMSAR1 => {
                 self.cmsar1 = v & 0xFFFF;
+                self.unpipe();
                 // The worker may be ahead, on a program VIF1 is to start.
                 #[cfg(target_arch = "x86_64")]
                 if !self.vu1.running() && let Some(a) = &mut self.vu1_ahead {
@@ -1204,13 +1395,13 @@ impl EeBus for Bus {
     }
 
     #[inline]
-    fn hle(&mut self, cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, cpu: &mut EeRegs, scratchpad: &mut [u8]) -> bool {
         self.now = cpu.cycles;
         let Some(mut h) = self.hle.take() else {
             return false;
         };
         timed!(crate::observe::Activity::Hle);
-        let r = h.ee_step(cpu, self);
+        let r = h.ee_step(cpu, self, scratchpad);
         if self.hle.is_none() {
             self.hle = Some(h);
         }

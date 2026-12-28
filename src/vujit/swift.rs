@@ -173,7 +173,8 @@ fn integer_write(lo: Lower) -> Option<u8> {
 fn known(pair: &MicroPair) -> bool {
     let (up, lo, uw, _) = pair.pipes();
     if uw & (E_BIT | D_BIT | T_BIT | M_BIT) != 0 || arithmetic(up).is_some_and(|a| a.2 == 0) { return false; }
-    let upper = !matches!(up, Upper::Invalid(_));
+    // ADDi uses operand-dependent rounding and the exact native helper.
+    let upper = !matches!(up, Upper::Invalid(_) | Upper::Arith { op: Fmac::Add, src: Src::I, .. });
     let lower = matches!(lo, Lower::Nop | Lower::Lq { .. } | Lower::Lqi { .. } | Lower::Lqd { .. } | Lower::Sq { .. }
         | Lower::Sqi { .. } | Lower::Sqd { .. } | Lower::Ilw { .. } | Lower::Ilwr { .. } | Lower::Isw { .. } | Lower::Iswr { .. }
         | Lower::Iaddiu { .. } | Lower::Isubiu { .. } | Lower::Iaddi { .. } | Lower::Ialu { .. } | Lower::Move { .. }
@@ -576,10 +577,20 @@ impl Emit<'_> {
         }
         dynasm!(self.a; vmulss xmm0, xmm0, xmm0; vmulss xmm1, xmm1, xmm1; vaddss xmm0, xmm0, xmm1
             ; vmulss xmm2, xmm2, xmm2; vaddss xmm0, xmm0, xmm2);
-        match op {
-            Efu::Eleng => dynasm!(self.a; vsqrtss xmm0, xmm0, xmm0),
-            Efu::Ersadd => dynasm!(self.a; mov eax, 0x3f80_0000; movd xmm1, eax; vdivss xmm0, xmm1, xmm0),
-            _ => {}
+        if matches!(op, Efu::Eleng | Efu::Ersadd) {
+            // The scalar EFU rounds reciprocals to nearest, and does the
+            // same for square roots with even unbiased exponents.
+            let truncate = self.a.new_dynamic_label();
+            if op == Efu::Eleng {
+                dynasm!(self.a; movd eax, xmm0; test eax, 1 << 23; jz =>truncate);
+            }
+            dynasm!(self.a; stmxcsr [rsp + NOW]; and DWORD [rsp + NOW], !0x6000; ldmxcsr [rsp + NOW]; =>truncate);
+            if op == Efu::Eleng {
+                dynasm!(self.a; vsqrtss xmm0, xmm0, xmm0);
+            } else {
+                dynasm!(self.a; mov eax, 0x3f80_0000; movd xmm1, eax; vdivss xmm0, xmm1, xmm0);
+            }
+            dynasm!(self.a; stmxcsr [rsp + NOW]; or DWORD [rsp + NOW], 0x6000; ldmxcsr [rsp + NOW]);
         }
         let (bad, latency) = (self.bad(), op.latency() as i32);
         // Behind the one still in flight, if there is one.

@@ -316,6 +316,9 @@ pub fn setup_tlb(ee: &mut Ee) {
     let m4m = 0x007F_E000;
     let m16m = 0x01FF_E000;
     let entries = [
+        // Keep the null page readable for the exception-handler table, but
+        // read-only. A store there exercises the kernel's TLB store handler.
+        (0, 0, lo(0, CACHED) & !D, lo(0x1000, CACHED)),
         (m16k, 0x7000_0000, S | D | V, 0),
         (m64k, 0x1000_0000, lo(0x1000_0000, UNC), 0),
         (m64k, 0x1100_0000, lo(0x1100_0000, UNC), 0),
@@ -352,6 +355,56 @@ pub fn phys(va: u32) -> Option<u32> {
         0x1000_0000..=0x1200_FFFF | 0x1FC0_0000..=0x1FFF_FFFF => Some(va),
         0x8000_0000..=0xBFFF_FFFF => Some(va & 0x1FFF_FFFF),
         _ => None,
+    }
+}
+
+/// The machine as a game's thread sees it: with the scratchpad, which is part
+/// of the CPU and not on the bus. Games run threads on stacks there and pass
+/// the kernel lists and results on them (measured: Jak and Daxter's transfer
+/// lists for the IOP).
+pub struct Game<'a> {
+    pub bus: &'a mut Bus,
+    pub spr: &'a mut [u8],
+}
+
+impl std::ops::Deref for Game<'_> {
+    type Target = Bus;
+    fn deref(&self) -> &Bus { self.bus }
+}
+
+impl std::ops::DerefMut for Game<'_> {
+    fn deref_mut(&mut self) -> &mut Bus { self.bus }
+}
+
+impl Game<'_> {
+    fn spr(&mut self, va: u32, n: usize) -> Option<&mut [u8]> {
+        if !(0x7000_0000..0x7000_4000).contains(&va) { return None; }
+        let at = (va & 0x3FFF) as usize;
+        self.spr.get_mut(at..at + n)
+    }
+    fn rd32(&mut self, va: u32) -> u32 {
+        let va = va & !3;
+        if let Some(m) = self.spr(va, 4) { return u32::from_le_bytes((&*m).try_into().unwrap()); }
+        phys(va).map_or(0, |a| self.bus.read32(a))
+    }
+    fn wr32(&mut self, va: u32, v: u32) {
+        let va = va & !3;
+        if let Some(m) = self.spr(va, 4) {
+            m.copy_from_slice(&v.to_le_bytes());
+        } else if let Some(a) = phys(va) {
+            self.bus.write32(a, v);
+        }
+    }
+    fn rd8(&mut self, va: u32) -> Option<u8> {
+        if let Some(m) = self.spr(va, 1) { return Some(m[0]); }
+        phys(va).map(|a| self.bus.read8(a))
+    }
+    fn wr8(&mut self, va: u32, v: u8) {
+        if let Some(m) = self.spr(va, 1) {
+            m[0] = v;
+        } else if let Some(a) = phys(va) {
+            self.bus.write8(a, v);
+        }
     }
 }
 
@@ -798,21 +851,14 @@ impl Kernel {
 
     // ---- memory helpers ---------------------------------------------------
 
-    fn rd32(bus: &mut Bus, va: u32) -> u32 {
-        phys(va & !3).map(|a| bus.read32(a)).unwrap_or(0)
-    }
-    fn wr32(bus: &mut Bus, va: u32, v: u32) {
-        if let Some(a) = phys(va & !3) {
-            bus.write32(a, v);
-        }
-    }
-    fn rd_str(bus: &mut Bus, va: u32, max: usize) -> String {
+    fn rd32(bus: &mut Game, va: u32) -> u32 { bus.rd32(va) }
+    fn wr32(bus: &mut Game, va: u32, v: u32) { bus.wr32(va, v) }
+    fn rd_str(bus: &mut Game, va: u32, max: usize) -> String {
         let mut s = Vec::new();
         for i in 0..max as u32 {
-            let Some(a) = phys(va.wrapping_add(i)) else {
+            let Some(c) = bus.rd8(va.wrapping_add(i)) else {
                 break;
             };
-            let c = bus.read8(a);
             if c == 0 {
                 break;
             }
@@ -1214,7 +1260,7 @@ impl Kernel {
     /// general path's large frames. False = not such a call (or a game
     /// installed its own handler for it): take the general path.
     #[inline(never)]
-    fn quick_poll(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn quick_poll(&mut self, cpu: &mut EeRegs, bus: &mut Game) -> bool {
         let n = (cpu.gpr32(3) as i32).unsigned_abs();
         if (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2 != cause::SYS
             || !matches!(n, 0x2B | 0x2C | 0x47 | 0x48)
@@ -1247,9 +1293,21 @@ impl Kernel {
         true
     }
 
-    fn exception(&mut self, cpu: &mut EeRegs, bus: &mut Bus) {
+    fn exception(&mut self, cpu: &mut EeRegs, bus: &mut Game) {
         let code = (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2;
         let epc = cpu.cop0[reg::EPC];
+        let vtlb_kind = match code {
+            cause::TLBL => Some(cause::TLBL),
+            cause::TLBS | cause::MOD => Some(cause::TLBS),
+            _ => None,
+        };
+        if let Some(kind) = vtlb_kind
+            && let Some(handler) = self.vhandlers.get(&(0x0D00 | kind)).copied()
+            && handler != 0
+        {
+            cpu.jump(handler);
+            return;
+        }
         if code != cause::SYS {
             let why = format!(
                 "exception {code} at {epc:08X} (word {:08X}, BadVAddr {:08X}, thread {:?})",
@@ -1323,9 +1381,10 @@ impl Kernel {
             }
             None => {
                 let s = self.sema(id).unwrap();
-                if s.max <= 0 || s.count < s.max {
-                    s.count += 1;
-                }
+                // The retail EE kernel reports max_count but does not
+                // discard surplus signals. A later wait can consume each
+                // one, even when both were signalled by the same thread.
+                s.count = s.count.saturating_add(1);
                 false
             }
         }
@@ -1335,7 +1394,7 @@ impl Kernel {
     /// built-in kernel has no matching debugger extension. At the observed
     /// trap-handler registration, complete that installer at its caller.
     /// No guest instructions or kernel memory are replaced.
-    fn finish_debugger_install(&self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn finish_debugger_install(&self, cpu: &mut EeRegs, bus: &mut Game) -> bool {
         let handler = cpu.gpr32(5);
         let ra = cpu.gpr32(31);
         if cpu.gpr32(4) != 13 || handler & 3 != 0
@@ -1373,7 +1432,7 @@ impl Kernel {
 
     /// Runs syscall `num` (negative = interrupt-context variant) with the
     /// CPU already set up to return after the SYSCALL.
-    pub fn syscall(&mut self, num: i32, cpu: &mut EeRegs, bus: &mut Bus) {
+    pub fn syscall(&mut self, num: i32, cpu: &mut EeRegs, bus: &mut Game) {
         let a = [
             cpu.gpr32(4),
             cpu.gpr32(5),
@@ -1470,15 +1529,14 @@ impl Kernel {
                 } else {
                     &mut self.dmac
                 };
-                if a[2] as i32 == -1 {
-                    let pos = list
-                        .iter()
-                        .position(|x| x.cause == a[0])
-                        .unwrap_or(list.len());
-                    list.insert(pos, h);
-                } else {
-                    list.push(h);
-                }
+                // The SDK's `next` selects the list position: -1 appends,
+                // zero prepends for this cause, and an ID inserts before it.
+                let pos = match a[2] as i32 {
+                    -1 => list.iter().rposition(|x| x.cause == a[0]).map_or(list.len(), |i| i + 1),
+                    0 => list.iter().position(|x| x.cause == a[0]).unwrap_or(list.len()),
+                    _ => list.iter().position(|x| x.id == a[2]).unwrap_or(list.len()),
+                };
+                list.insert(pos, h);
                 id as i32
             }
             0x11 | 0x13 => {
@@ -1664,6 +1722,15 @@ impl Kernel {
                                 Self::wr32(bus, a[1] + 4 * i as u32, *v);
                             }
                         }
+                        // A self-suspended thread can observe its suspended
+                        // state once; the kernel then resumes it when no peer
+                        // is runnable, as the EE scheduler does in this case.
+                        if id as usize == self.current.unwrap_or(usize::MAX)
+                            && t.status & THS_SUSPEND != 0
+                            && let Some(current) = self.threads.get_mut(id as usize)
+                        {
+                            current.status = THS_RUN;
+                        }
                         t.status as i32
                     }
                     // An id without a thread has status 0.
@@ -1719,14 +1786,17 @@ impl Kernel {
                 }
             }
             0x37 | 0x38 => {
-                // Only the interrupt form suspends the running thread.
                 let id = a[0];
                 let own = n == 0x37 && self.current == Some(id as usize);
                 match self.thread(id) {
-                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 && !own => {
+                    Some(t) if t.status & (THS_DORMANT | THS_SUSPEND) == 0 => {
+                        // A thread may suspend itself; rescheduling lets a
+                        // different runnable thread resume it later.
                         t.status |= THS_SUSPEND;
                         t.status &= !(THS_READY | THS_RUN);
-                        resched = true;
+                        // With no peer ready, self-suspend returns into the
+                        // guest so it can observe status before idle resumes it.
+                        resched = !own;
                         id as i32
                     }
                     _ => -1,
@@ -1850,9 +1920,7 @@ impl Kernel {
             0x6E => 0,
             0x6F => {
                 for i in 0..a[1].min(0x1000) {
-                    if let Some(p) = phys(a[0].wrapping_add(i)) {
-                        bus.write8(p, 0);
-                    }
+                    bus.wr8(a[0].wrapping_add(i), 0);
                 }
                 0
             }
@@ -1876,11 +1944,13 @@ impl Kernel {
             // it (ps2sdk WRITEBACK_DCACHE / INVALIDATE_DCACHE /
             // INVALIDATE_CACHE), 2 is the instruction cache.
             0x64 if a[0] == 0 => {
-                bus.dcache.write_back_all(&bus.ram);
+                bus.bus.dcache.now = bus.bus.clock();
+                bus.bus.dcache.write_back_all(&bus.bus.ram);
                 0
             }
             0x64 if a[0] & 1 != 0 => {
-                bus.dcache.invalidate_all(&mut bus.ram);
+                bus.bus.dcache.now = bus.bus.clock();
+                bus.bus.dcache.invalidate_all(&mut bus.bus.ram);
                 0
             }
             0x60..=0x62 | 0x64 | 0x66 | 0x68 | 0x6A | 0x75 | 0x82 | 0x85 | 0x86 | 0x7D | 0x80 => 0,
@@ -1966,7 +2036,7 @@ impl Kernel {
         self.schedule(cpu);
     }
 
-    fn refer_sema(&self, bus: &mut Bus, id: u32, dest: u32) -> i32 {
+    fn refer_sema(&self, bus: &mut Game, id: u32, dest: u32) -> i32 {
         let Some(Some(s)) = self.semas.get(id as usize) else { return -1 };
         if dest == 0 { return id as i32; }
         let waiting = self.threads.iter().filter(|(_, t)| {
@@ -1990,7 +2060,7 @@ impl Kernel {
         self.semas.get_mut(id as usize).and_then(|s| s.as_mut())
     }
 
-    fn create_thread(&mut self, bus: &mut Bus, p: u32) -> i32 {
+    fn create_thread(&mut self, bus: &mut Game, p: u32) -> i32 {
         let f: Vec<u32> = (0..9).map(|i| Self::rd32(bus, p + 4 * i)).collect();
         let Some(id) = self.threads.free_from(2) else {
             return -1;
@@ -2043,7 +2113,7 @@ impl Kernel {
         (top & !0xF) as i32
     }
 
-    fn sif_set_dma(&mut self, bus: &mut Bus, list: u32, n: u32) -> i32 {
+    fn sif_set_dma(&mut self, bus: &mut Game, list: u32, n: u32) -> i32 {
         if n == 0 || n > 32 {
             return 0;
         }
@@ -2057,13 +2127,15 @@ impl Kernel {
                 Self::rd32(bus, p + 8),
                 Self::rd32(bus, p + 12),
             ];
-            let src = dma_addr(item[0]) & !15;
+            let src = item[0] & !15;
+            let dma = dma_addr(src);
             if i < SIF1_COPY_ITEMS && item[2] <= SIF1_COPY_MAX
-                && src + SIF1_COPY_MAX <= crate::bus::RAM_MASK + 1 {
+                && (dma & 0x8000_0000 != 0 || dma + SIF1_COPY_MAX <= crate::bus::RAM_MASK + 1) {
                 let slot = id % SIF1_COPY_LISTS * SIF1_COPY_ITEMS + i;
                 let copy = K_SIF1_COPY + slot * SIF1_COPY_MAX;
                 for o in (0..item[2].div_ceil(16) * 16).step_by(4) {
-                    let v = bus.read32(src + o);
+                    // A source outside the memory map wraps as for the DMAC.
+                    let v = if dma & 0x8000_0000 != 0 { bus.rd32(src + o) } else { bus.read32(dma + o) };
                     bus.write32(copy + o, v);
                 }
                 item[0] = copy;
@@ -2228,11 +2300,28 @@ impl Kernel {
     /// The kernel's own addresses (exception vectors, return trampolines,
     /// idle): everything [`EeHle::ee_step`] does not serve inline.
     #[inline(never)]
-    fn kernel_entry(&mut self, pc: u32, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn kernel_entry(&mut self, pc: u32, cpu: &mut EeRegs, bus: &mut Game) -> bool {
         match pc {
             K_VEC_COMMON => self.exception(cpu, bus),
             K_VEC_INT => self.interrupt(cpu, bus),
-            K_VEC_REFILL | K_VEC_COUNTER | K_VEC_DEBUG => {
+            K_VEC_REFILL => {
+                let code = (cpu.cop0[reg::CAUSE] & cause::EXCCODE) >> 2;
+                let handler = self.vhandlers.get(&(0x0D00 | code)).copied().unwrap_or(0);
+                if matches!(code, cause::TLBL | cause::TLBS) && handler != 0 {
+                    // Refill handlers run from the refill vector with EXL
+                    // still set. They own the EPC update and return with ERET.
+                    cpu.jump(handler);
+                } else {
+                    let why = format!(
+                        "exception vector {pc:08X} (EPC {:08X}, word {:08X}, BadVAddr {:08X})",
+                        cpu.cop0[reg::EPC],
+                        Self::rd32(bus, cpu.cop0[reg::EPC]),
+                        cpu.cop0[reg::BADVADDR]
+                    );
+                    self.halt(cpu, why);
+                }
+            }
+            K_VEC_COUNTER | K_VEC_DEBUG => {
                 let why = format!(
                     "exception vector {pc:08X} (EPC {:08X}, word {:08X}, BadVAddr {:08X})",
                     cpu.cop0[reg::EPC],
@@ -2287,7 +2376,7 @@ impl EeHle for Kernel {
 
     // Called before every interpreted instruction: the common cases stay
     // small here, the kernel's own entry points live out of line.
-    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool {
+    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) -> bool {
         let pc = cpu.pc;
         if pc & 0xFFFF_E000 != 0x8000_0000 {
             if cpu.cycles >= self.next_poll {
@@ -2295,13 +2384,15 @@ impl EeHle for Kernel {
             }
             return false;
         }
+        let bus = &mut Game { bus, spr: scratchpad };
         if pc == K_VEC_COMMON && self.quick_poll(cpu, bus) {
             return true;
         }
         self.kernel_entry(pc, cpu, bus)
     }
 
-    fn vblank(&mut self, bus: &mut Bus) {
+    fn vblank(&mut self, bus: &mut Bus, scratchpad: &mut [u8]) {
+        let bus = &mut Game { bus, spr: scratchpad };
         if self.vsync_flag[0] != 0 {
             // One V-blank per SetVSyncFlag: the games point it at locals
             // of the function that waits (measured: Virtua Fighter 4 and
@@ -2309,10 +2400,9 @@ impl EeHle for Kernel {
             // `jr ra` to 1, when the kernel keeps writing every V-blank).
             let f = std::mem::take(&mut self.vsync_flag);
             Self::wr32(bus, f[0], 1);
-            if let Some(p) = phys(f[1] & !7) {
-                let csr = bus.gs.csr;
-                bus.write64(p, csr);
-            }
+            let csr = bus.gs.csr;
+            Self::wr32(bus, f[1] & !7, csr as u32);
+            Self::wr32(bus, (f[1] & !7) + 4, (csr >> 32) as u32);
         }
         // A finished SIF0 block nobody will take (channel 5 interrupt
         // masked): keep the channel receiving.
@@ -2661,6 +2751,34 @@ impl EeHle for Kernel {
         k.trace = self.trace;
         *self = k;
         Ok(())
+    }
+
+    fn after_load(&mut self, cpu: &mut EeRegs, bus: &mut Bus) {
+        use crate::dmac::{CH_GIF, CH_VIF1, CHCR_TTE};
+        // A timeout BREAK in an old state left the running thread's
+        // registers in place. Never step over ordinary traps, a branch
+        // delay slot or a live transfer that could still complete.
+        let cause = cpu.cop0[reg::CAUSE];
+        let gif = &bus.dmac.ch[CH_GIF];
+        let vif = &bus.dmac.ch[CH_VIF1];
+        if cpu.pc != K_HALT || self.halted.is_none() || self.current.is_some()
+            || cause & (cause::BD | cause::EXCCODE) != cause::BP << 2
+            || gif.running() || gif.madr & 0x8000_0000 == 0 || gif.qwc != 0
+            || !vif.running() || vif.qwc == 0 || vif.chcr & CHCR_TTE == 0
+            || bus.vif1.code >> 24 != 0x50
+        {
+            return;
+        }
+        let mut running = self.threads.iter().filter(|(_, t)| t.status == THS_RUN);
+        let Some((id, _)) = running.next() else { return };
+        if running.next().is_some() || !bus.gif.recover_scratch_tail((gif.madr & 0x3ff0) / 16) {
+            return;
+        }
+        self.current = Some(id);
+        self.halted = None;
+        cpu.cop0[reg::STATUS] = STATUS_GAME;
+        let resume = cpu.cop0[reg::EPC].wrapping_add(4);
+        cpu.jump(resume);
     }
 
     fn clone_box(&self) -> Box<dyn EeHle> {

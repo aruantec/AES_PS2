@@ -111,7 +111,9 @@ pub mod pccr {
     pub const U1: u32 = 1 << 14;
     pub const EVENT1_SHIFT: u32 = 15;
     pub const CTE: u32 = 1 << 31;
-    pub const WRITABLE: u32 = 0x800F_FFFE;
+    // Bit 10 is reserved and reads as zero on the EE; keep guest writes
+    // from making it visible in PCCR readback.
+    pub const WRITABLE: u32 = 0x800F_FBFE;
 }
 
 /// Assumption: PRId reads Implementation 0x2E (the EE Core), revision
@@ -304,11 +306,14 @@ impl Ee {
             reg::CONFIG => c[rd] = (c[rd] & !CONFIG_WRITABLE) | (v & CONFIG_WRITABLE),
             reg::DEBUG => self.r.dbg[(raw & 7) as usize] = v,
             reg::PERF => {
-                if raw & 1 == 0 {
+                let sel = raw & 7;
+                if sel == 0 {
                     self.r.perf[0] = v & pccr::WRITABLE;
-                } else {
-                    self.r.perf[1 + ((raw >> 1) & 1) as usize] = v;
+                } else if sel & 1 != 0 {
+                    self.r.perf[1 + ((sel >> 1) & 1) as usize] = v;
                 }
+                // Even nonzero performance selectors alias PCCR for reads,
+                // but hardware ignores writes through those selectors.
             }
             7 | 17..=22 | 26 | 27 | 31 => {}
             _ => c[rd] = v,

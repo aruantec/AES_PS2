@@ -419,6 +419,27 @@ fn ee_init(r: &mut Rig) {
 // ---- loading / linking --------------------------------------------------------
 
 #[test]
+fn linked_import_preserves_the_link_during_a_delayed_ra_load() {
+    let mut a = Asm::new();
+    a.imports("sysclib", &[27]); // strlen
+    let entry = a.at();
+    a.addiu(SP, SP, -24);
+    a.sw(RA, SP, 16);
+    a.la(A0, LOG);
+    a.call("sysclib", 27);
+    *a.w.last_mut().unwrap() = 0x8FBF_0010; // lw ra, 16(sp) in the JAL delay slot
+    a.addiu(V0, ZERO, 42);
+    a.addiu(SP, SP, 24);
+    a.jr(RA);
+
+    let mut r = Rig::new();
+    let id = r.start(&a.irx("linkra", entry));
+    r.run(1000);
+    let module = &r.k.k.modules[r.k.module_ix(id).unwrap()];
+    assert_eq!(module.result, 42);
+}
+
+#[test]
 fn irx_loads_relocates_and_links_imports() {
     let mut a = Asm::new();
     a.imports("sysclib", &[27]);
@@ -489,6 +510,30 @@ fn kernel_modules_from_the_disc_are_not_run() {
 }
 
 // ---- threads ------------------------------------------------------------------
+
+#[test]
+fn fresh_thread_stack_respects_fill_attributes() {
+    let mut r = Rig::new();
+    const SIZE: usize = 0x450; // Valid stack with padding in the allocator's final block.
+    let create = |r: &mut Rig, attr, size| {
+        r.k.create_thread(0x0200_0000 | attr, 0, 0x20000, size, 40, 0)
+    };
+    assert_eq!(create(&mut r, 0, 0x12f), Err(KE_ILLEGAL_STACKSIZE));
+    assert_eq!(create(&mut r, 1, 0x400), Err(KE_ILLEGAL_ATTR));
+    for (attr, expected) in [(0, 0xFF), (TH_NO_FILLSTACK, 0x35), (TH_CLEAR_STACK, 0)] {
+        let id = create(&mut r, attr, SIZE as u32).unwrap();
+        let i = r.k.thread_ix(id).unwrap();
+        let base = r.k.k.threads[i].stack as usize;
+        let ram = &mut r.k.iop.hw.ram;
+        assert!(ram[base..base + SIZE].iter().all(|&b| b == expected));
+        assert_eq!(ram[base + SIZE], 0);
+        ram[base..base + SIZE].fill(0x35);
+        r.k.k.threads.remove(i);
+        r.k.free(base as u32);
+    }
+    // Cold Fear's sound library asks for less than 0x400 bytes.
+    assert!(create(&mut r, 0, 0x130).is_ok());
+}
 
 #[test]
 fn threads_run_by_priority() {
@@ -1390,6 +1435,35 @@ fn cdvdman_reads_sectors_with_the_drive_timing() {
     assert_eq!(r.k.r8(0x0019_0000 + 2048), 21);
 }
 
+/// Whole sectors for an address that channel 3 cannot name.
+#[test]
+fn whole_sectors_reach_an_odd_address() {
+    const TO: u32 = 0x0019_0003;
+    let mut a = Asm::new();
+    a.imports("cdvdman", &[CD_READ]);
+    let entry = a.at();
+    a.prologue();
+    a.li(A0, 20);
+    a.li(A1, 2);
+    a.li(A2, TO);
+    a.la(A3, SCRATCH + 0x90);
+    a.call("cdvdman", CD_READ);
+    a.li(V0, 0);
+    a.epilogue();
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("odd", 64));
+    r.k.w32(TO & !3, 0xEEEE_EEEE);
+    r.k.w32(TO + 4096 & !3, 0xEEEE_EEEE);
+    r.start(&a.irx("oddtest", entry));
+    r.run(10_000 + crate::cdvd::SEEK_CYCLES + 2 * IOP_HZ * 2048 / crate::cdvd::CD_RATE);
+    assert!(!r.k.k.cd.busy);
+    let got: Vec<u8> = (0..4100).map(|i| r.k.r8((TO & !3) + i)).collect();
+    assert_eq!(got[..3], [0xEE; 3], "nothing below the buffer");
+    assert!(got[3..2051].iter().all(|&b| b == 20));
+    assert!(got[2051..4099].iter().all(|&b| b == 21));
+    assert_eq!(got[4099], 0xEE, "nothing behind it");
+}
+
 #[test]
 fn cdvdman_tells_how_far_a_running_read_is() {
     // A thread reads three sectors and logs sceCdGetReadPos every 100 us.
@@ -1757,7 +1831,7 @@ fn fileio_reads_a_file_through_the_drive() {
     r.run(100);
     let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
     let mut send = vec![0u32; 65];
-    send[1] = u32::from_le_bytes(*b"host");
+    send[1] = u32::from_le_bytes(*b"none");
     send[2] = u32::from_le_bytes(*b":a\0\0");
     call(&mut r, sd, 0, &send, 4);
     r.run(RPC_LATENCY + 200);
@@ -1952,6 +2026,7 @@ fn iop_code_calls_an_ee_server() {
     assert_eq!(r.ee_words(0xEB00).expect("send data")[0], 0x5151);
     let call = bl.iter().find(|b| b.0 == EE_BUF).expect("call sent").2.clone();
     assert_eq!(call[2], crate::iop_hle::SIF_CMD_RPC_CALL);
+    assert_eq!(call[12], 1, "a blocking client must request RPC_END");
     assert_eq!((call[8], call[9], call[10], call[11], call[13]), (5, 8, base + SCRATCH + 0x160, 16, 0xE5E0));
     // The EE sends the answer data to the IOP, then RPC_END.
     r.send(base + SCRATCH + 0x160, &[0xAAAA, 0, 0, 0]);
@@ -2258,4 +2333,41 @@ fn memory_below_the_exception_vector_reads_zero() {
     let id = r.start(&a.irx("nullread", entry));
     r.run(20_000);
     assert_eq!(r.log(id), vec![0, 0, 0]);
+}
+
+/// A new thread's registers come from a context below its stack pointer that
+/// stays there: Cold Fear's sound thread takes a variable from it.
+#[test]
+fn a_started_thread_has_its_context_below_the_stack_pointer() {
+    let mut r = Rig::new();
+    let id = r.k.create_thread(0x0200_0000, 0, 0x20000, 0x800, 40, 0x1234).unwrap();
+    let i = r.k.thread_ix(id).unwrap();
+    r.k.start_thread(i, 5, 6);
+    r.k.lay_context(i);
+    let sp = r.k.k.threads[i].ctx.gpr[29];
+    let word = |o: u32| r.k.r32(sp - 0x98 + o);
+    assert_eq!([word(0x10), word(0x14), word(0x70), word(0x74), word(0x8c)], [5, 6, 0x1234, sp, 0x20000]);
+    assert_eq!([word(0x20), word(0x40), word(0x60)], [0; 3], "not the fill pattern");
+}
+
+/// The bytes of cache lines a buffer shares with other data are not DMA's:
+/// the EE may write there while the read runs.
+#[test]
+fn a_read_sends_the_bytes_of_shared_cache_lines_apart() {
+    let mut r = Rig::new();
+    r.disc = Some(temp_disc("shared_lines", 16));
+    ee_init(&mut r);
+    r.run(100);
+    let sd = bind(&mut r, crate::iop_hle::SID_FILEIO);
+    let fd = r.k.file_slot(File { lba: 3, size: 8192, pos: 0, dev: 0 });
+    for (at, n, dma) in [(0x20_0010, 0x100, Some((0x20_0040, 0xc0))), (0x20_0000, 0x80, Some((0x20_0000, 0x80))),
+        (0x20_0040, 0x68, Some((0x20_0040, 0x40))), (0x20_0010, 0x20, None), (0x20_0034, 0x20, None)] {
+        r.out.clear();
+        call(&mut r, sd, 2, &[10, 0x0011_0014, 4, fd, at, n, 0], 4);
+        r.run(crate::cdvd::SEEK_CYCLES + 2 * IOP_HZ * 2048 / crate::cdvd::CD_RATE + RPC_LATENCY);
+        let sent: Vec<_> = r.blocks().iter().filter(|b| b.0 >> 20 == 2 && b.0 != crate::kernel::K_PATCH)
+            .map(|b| (b.0, 4 * b.2.len() as u32)).collect();
+        assert_eq!(sent, dma.into_iter().collect::<Vec<_>>(), "{n:#x} bytes to {at:#x}");
+        assert_eq!(ee_bytes(&r, at, n).len(), n as usize);
+    }
 }

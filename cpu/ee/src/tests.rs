@@ -116,7 +116,7 @@ impl EeBus for Bus {
     fn bc2(&mut self) -> bool {
         self.bc2
     }
-    fn hle(&mut self, cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, cpu: &mut EeRegs, _scratchpad: &mut [u8]) -> bool {
         match self.hook.as_mut() {
             Some(h) => h(cpu),
             None => false,
@@ -1305,18 +1305,18 @@ fn qfsrv_and_the_sa_register() {
     m.set(12, 3);
     m.x(ri(0x18, 12, 0)); // mtsab t4, 0 -> 3 bytes
     m.x(sp(0x28, 0, 0, T3, 0)); // mfsa
-    assert_eq!(m.g(11), 24);
+    assert_eq!(m.g(11), 3);
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(3)); // bytes 3..18
     m.set(12, 0x13);
     m.x(ri(0x18, 12, 0x10)); // (0x13 ^ 0x10) & 15 = 3 bytes
-    assert_eq!(m.ee.sa, 24);
+    assert_eq!(m.ee.sa, 3);
     m.set(12, 1);
     m.x(ri(0x19, 12, 0)); // mtsah 1 halfword
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(2));
     m.set(12, 0);
     m.x(sp(0x29, 12, 0, 0, 0)); // mtsa 0
     assert_eq!(p(&mut m, mmi1(27), s, t), t);
-    m.set(12, 64);
+    m.set(12, 8);
     m.x(sp(0x29, 12, 0, 0, 0));
     assert_eq!(p(&mut m, mmi1(27), s, t), lanes_b(8));
 }
@@ -1407,8 +1407,8 @@ fn parallel_halfword_multiply() {
     m.ee.hi = from_w([9; 4]);
     let r = p(&mut m, mmi2(17), s, t); // phmadh
     assert_eq!(r, from_w([30, 70, 110, 0xFFFF_8047]));
-    assert_eq!(m.ee.lo, from_w([30, 9, 110, 9]));
-    assert_eq!(m.ee.hi, from_w([70, 9, 0xFFFF_8047, 9]));
+    assert_eq!(m.ee.lo, from_w([30, 20, 110, 60])); // odd words: the odd products
+    assert_eq!(m.ee.hi, from_w([70, 40, 0xFFFF_8047, 0xFFFF_8001]));
     let r = p(&mut m, mmi2(21), s, t); // phmsbh
     assert_eq!(r, from_w([10, 10, 10, 0xFFFF_7FBB]));
 }
@@ -1542,6 +1542,11 @@ fn fop(m: &mut M, funct: u32, a: u32, b: u32) -> u32 {
     m.ee.fpr[3]
 }
 
+/// FCR31 without the two bits that always read 1.
+fn flags(m: &M) -> u32 {
+    m.ee.fcr31 & !FCR31_RESET
+}
+
 #[test]
 fn fpu_basic_arithmetic() {
     let mut m = M::new();
@@ -1554,18 +1559,18 @@ fn fpu_basic_arithmetic() {
     assert_eq!(fop(&mut m, 0x16, F1, F4), FHALF);
     assert_eq!(fop(&mut m, 0x28, FM1, F1), F1); // max
     assert_eq!(fop(&mut m, 0x29, FM1, F1), FM1); // min
-    assert_eq!(m.ee.fcr31, 0);
+    assert_eq!(flags(&m), 0);
 }
 
 #[test]
 fn fpu_overflow_underflow_and_sticky_flags() {
     let mut m = M::new();
     assert_eq!(fop(&mut m, 0x02, 0x7F00_0000, 0x7F00_0000), 0x7FFF_FFFF);
-    assert_eq!(m.ee.fcr31, fcr::O | fcr::SO);
+    assert_eq!(flags(&m), fcr::O | fcr::SO);
     fop(&mut m, 0x00, F1, F2);
-    assert_eq!(m.ee.fcr31, fcr::SO, "O cleared, SO sticky");
+    assert_eq!(flags(&m), fcr::SO, "O cleared, SO sticky");
     assert_eq!(fop(&mut m, 0x02, 0x0080_0000, FHALF), 0);
-    assert_eq!(m.ee.fcr31, fcr::U | fcr::SU | fcr::SO);
+    assert_eq!(flags(&m), fcr::U | fcr::SU | fcr::SO);
     assert_eq!(fop(&mut m, 0x02, 0x8080_0000, FHALF), 0x8000_0000);
     // Negative overflow clamps to the largest negative magnitude.
     // (exponent 255 is an ordinary number: -max-ish * 2 still fits)
@@ -1576,16 +1581,16 @@ fn fpu_overflow_underflow_and_sticky_flags() {
     // Divide flags are a separate class: an add leaves them.
     m.ee.fcr31 = 0;
     assert_eq!(fop(&mut m, 0x03, F1, 0), 0x7FFF_FFFF);
-    assert_eq!(m.ee.fcr31, fcr::D | fcr::SD);
+    assert_eq!(flags(&m), fcr::D | fcr::SD);
     assert_eq!(fop(&mut m, 0x03, FM1, 0), 0xFFFF_FFFF);
     fop(&mut m, 0x00, F1, F2);
-    assert_eq!(m.ee.fcr31, fcr::D | fcr::SD);
+    assert_eq!(flags(&m), fcr::D | fcr::SD);
     fop(&mut m, 0x03, 0, 0);
-    assert_eq!(m.ee.fcr31, fcr::I | fcr::SI | fcr::SD);
+    assert_eq!(flags(&m), fcr::I | fcr::SI | fcr::SD);
     assert_eq!(fop(&mut m, 0x04, 0, 0xC080_0000), F2); // sqrt(-4): |b|, I
-    assert_eq!(m.ee.fcr31, fcr::I | fcr::SI | fcr::SD);
+    assert_eq!(flags(&m), fcr::I | fcr::SI | fcr::SD);
     fop(&mut m, 0x03, F1, F1);
-    assert_eq!(m.ee.fcr31, fcr::SI | fcr::SD);
+    assert_eq!(flags(&m), fcr::SI | fcr::SD);
 }
 
 #[test]
@@ -1623,7 +1628,7 @@ fn fpu_abs_neg_mov_leave_flags() {
     assert_eq!(fop(&mut m, 0x07, F1, 0), FM1);
     assert_eq!(fop(&mut m, 0x06, 0x1234_5678, 0), 0x1234_5678);
     assert_eq!(fop(&mut m, 0x05, 0xFFFF_FFFF, 0), 0x7FFF_FFFF);
-    assert_eq!(m.ee.fcr31, fcr::O | fcr::SO | fcr::U);
+    assert_eq!(flags(&m), fcr::O | fcr::SO | fcr::U);
 }
 
 #[test]
@@ -1646,7 +1651,7 @@ fn fpu_conversions() {
     assert_eq!(cvts(&mut m, 0xFFFF_FFFF), FM1);
     assert_eq!(cvts(&mut m, 0x7FFF_FFFF), 0x4EFF_FFFF); // truncated
     assert_eq!(cvts(&mut m, 0), 0);
-    assert_eq!(m.ee.fcr31, 0);
+    assert_eq!(flags(&m), 0);
 }
 
 #[test]
@@ -1666,7 +1671,7 @@ fn fpu_compare() {
     assert!(c(&mut m, 0x34, 0x7F00_0000, 0x7F80_0000)); // exponent 255 is a number
     assert!(c(&mut m, 0x34, 0xFF80_0000, 0xFF00_0000));
     assert!(!c(&mut m, 0x30, F1, F1)); // c.f
-    assert_eq!(m.ee.fcr31 & !fcr::C, 0, "compares set no other flag");
+    assert_eq!(flags(&m) & !fcr::C, 0, "compares set no other flag");
 }
 
 #[test]
@@ -1705,9 +1710,9 @@ fn fpu_moves_and_control() {
     assert_eq!(m.g(8), FCR0_VALUE as u64);
     m.set(9, 0xFFFF_FFFF);
     m.x(cop1(6, T1, 31)); // ctc1
-    assert_eq!(m.ee.fcr31, fcr::WRITABLE);
+    assert_eq!(flags(&m), fcr::WRITABLE);
     m.x(cop1(2, T0, 31));
-    assert_eq!(m.g(8), fcr::WRITABLE as u64);
+    assert_eq!(m.g(8), sx(fcr::WRITABLE | FCR31_RESET));
     mem_init(&mut m);
     m.x(im(0x31, 16, 7, 4)); // lwc1 f7
     assert_eq!(m.ee.fpr[7], 0x8877_6655);

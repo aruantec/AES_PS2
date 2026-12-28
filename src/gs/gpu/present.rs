@@ -228,6 +228,9 @@ pub struct PresentOpts {
     /// Resize the picture to this size (None: keep it).
     pub out_size: Option<(u32, u32)>,
     pub post: Post,
+    /// Any number of the front end. It comes back with the field's picture
+    /// (`Ps2::picture_tag`), which can be finished several fields later.
+    pub tag: u64,
 }
 
 /// assumption: per-channel difference above which a pixel counts as

@@ -247,6 +247,10 @@ impl Programs {
         }
     }
 
+    pub fn unpack(&self) -> &ComputePipeline {
+        &self.decode
+    }
+
     pub fn specialized(&self, tag: u32) -> Option<&ComputePipeline> {
         match tag {
             STRIP => Some(&self.strip),
@@ -447,10 +451,12 @@ pub(super) fn solid(r: &Recorder, batch: &[(u32, [i32; 4])]) -> Option<(usize, s
         || c[54] != 0
         || p[4] / 16 < c[29]
         || p[5] / 16 < c[31]
-        || p[15] / 16 > c[32] + 1
+        || p[5] / 16 > c[32]
     {
         return None;
     }
+    // What lies below the scissor is not drawn.
+    let bottom = (p[15] / 16).min(c[32] + 1);
     let mut end = p[4];
     let mut count = 0;
     for &(id, _) in batch {
@@ -472,8 +478,8 @@ pub(super) fn solid(r: &Recorder, batch: &[(u32, [i32; 4])]) -> Option<(usize, s
         end = q[14];
     }
     let w = (end - p[4]) / 16;
-    let h = (p[15] - p[5]) / 16;
-    let rows = (p[15] / 16).div_ceil(32) * c[37];
+    let h = bottom - p[5] / 16;
+    let rows = bottom.div_ceil(32) * c[37];
     if w * h < 4096 || rows > 512 {
         return None;
     }
@@ -505,7 +511,7 @@ pub(super) const ALPHA: u32 = 0x414c5048;
 
 pub(super) fn alpha_map(p: &[u32], c: &[u32]) -> bool {
     c[0] == 26 && c[3] == 0x1b && c[6..8] == [1, 0]
-        && c[10..12] == [1, 1] && c[17..20] == [0, 1, 1]
+        && c[10..12] == [1, 1] && (c[17..20] == [0, 1, 1] || c[17..20] == [0, 0, 0])
         && c[22] == (c[36] * 32 | (c[37] << 16))
         && c[34] == 0x30000 && c[35] == 0 && c[38] == 0
         && c[39] == 0x00ff_ffff && c[42] != 0 && c[54] == 0

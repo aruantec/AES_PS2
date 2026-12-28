@@ -16,6 +16,87 @@
 use crate::{Ee, Inst, Op};
 use aruanps2_vu::float::{self, FRes, MAX, SIGN};
 
+fn nearest_ee_result(v: f64) -> u32 {
+    let bits = (v as f32).to_bits();
+    if bits & 0x7F80_0000 == 0x7F80_0000 {
+        (bits & SIGN) | MAX
+    } else if bits & 0x7F80_0000 == 0 {
+        bits & SIGN
+    } else {
+        bits
+    }
+}
+
+fn ee_div(a: u32, b: u32) -> float::Div {
+    let mut result = float::div(a, b);
+    if !result.invalid && !result.div0
+        && (a & 0x7F80_0000) != 0x7F80_0000
+        && (b & 0x7F80_0000) != 0x7F80_0000
+    {
+        // EE FDIV rounds its finite quotient to the nearest single result;
+        // the VU divider keeps its separate truncating behavior.
+        result.v = nearest_ee_result(float::to_f64(a) / float::to_f64(b));
+    }
+    result
+}
+
+fn ee_rsqrt(a: u32, b: u32) -> float::Div {
+    let mut result = float::rsqrt(a, b);
+    if !result.invalid && !result.div0 && (a & 0x7F80_0000) != 0x7F80_0000 {
+        let exact_root = float::to_f64(b & !SIGN).sqrt();
+        let root = nearest_ee_result(exact_root);
+        if float::to_f64(root) == exact_root || root & 0x007F_FFFF == 0 {
+            // Exact roots, and roots rounded onto a power-of-two boundary,
+            // feed the EE divider's rounded quotient path.
+            result.v = nearest_ee_result(float::to_f64(a) / float::to_f64(root));
+        }
+    }
+    result
+}
+
+fn ee_sqrt(b: u32) -> float::Div {
+    let mut result = float::sqrt(b);
+    if !float::is_zero(b) {
+        // EE SQRT rounds finite roots to single precision; the VU helper
+        // intentionally retains its truncating behavior.
+        result.v = nearest_ee_result(float::to_f64(b & !SIGN).sqrt());
+    }
+    result
+}
+
+fn ee_mul(a: u32, b: u32) -> FRes {
+    let fs_is_power_of_two = a & 0x007F_FFFF == 0 && a & 0x7F80_0000 != 0;
+    let ft = if fs_is_power_of_two && b & 0x007F_FFFF == 0x007F_FFFF {
+        // With an exact-power FS, the EE multiplier loses the final guard
+        // bit when FT's fraction is saturated; other exponent-255 inputs
+        // (including CF_MAX_EXP) retain their encoded low bits.
+        b & !1
+    } else {
+        b
+    };
+    float::mul(a, ft)
+}
+
+fn ee_madd(acc: u32, a: u32, b: u32, subtract: bool) -> FRes {
+    let product = ee_mul(a, b);
+    let ea = (a >> 23) & 0xFF;
+    let eb = (b >> 23) & 0xFF;
+    if product.o && ea + eb > 400 {
+        // At this exponent gap the product is far beyond any accumulator
+        // cancellation, so the EE result remains the saturated product.
+        // Subtracting a saturated product reverses its sign; saturation
+        // itself does not make the multiply-subtract result positive.
+        FRes { v: if subtract { product.v ^ SIGN } else { product.v }, ..product }
+    } else {
+        let sum = if subtract {
+            float::sub_no_sticky(acc, product.v)
+        } else {
+            float::add_no_sticky(acc, product.v)
+        };
+        FRes { v: sum.v, o: sum.o || product.o, u: sum.u || product.u }
+    }
+}
+
 /// FCR31 bits.
 pub mod fcr {
     pub const SU: u32 = 1 << 3;
@@ -33,8 +114,8 @@ pub mod fcr {
 
 /// Assumption: FCR0 reads Implementation 0x2E, revision 0x30.
 pub const FCR0_VALUE: u32 = 0x2E30;
-/// Assumption: FCR31 after reset is 0.
-pub const FCR31_RESET: u32 = 0;
+/// EE reset exposes fixed implementation/condition bits in FCR31.
+pub const FCR31_RESET: u32 = 0x0100_0001;
 
 /// Assumption (latencies, to be checked against the EE Core manual's
 /// table): DIV.S and SQRT.S occupy the divider for 8 cycles, RSQRT.S for
@@ -120,31 +201,31 @@ impl Ee {
         let wait = self.fdiv_wait(&[fs as u8, ft as u8, fd as u8], divide, now);
         let mut lat = 0u64;
         match i.op {
-            AddS => self.r.fpr[fd] = self.ou(float::add(a, b)),
-            SubS => self.r.fpr[fd] = self.ou(float::sub(a, b)),
-            MulS => self.r.fpr[fd] = self.ou(float::mul(a, b)),
+            AddS => self.r.fpr[fd] = self.ou(float::add_no_sticky(a, b)),
+            SubS => self.r.fpr[fd] = self.ou(float::sub_no_sticky(a, b)),
+            MulS => self.r.fpr[fd] = self.ou(ee_mul(a, b)),
             DivS => {
-                self.r.fpr[fd] = self.id(float::div(a, b));
+                self.r.fpr[fd] = self.id(ee_div(a, b));
                 lat = FDIV_CYCLES;
             }
             SqrtS => {
-                self.r.fpr[fd] = self.id(float::sqrt(b));
+                self.r.fpr[fd] = self.id(ee_sqrt(b));
                 lat = FSQRT_CYCLES;
             }
             RsqrtS => {
-                self.r.fpr[fd] = self.id(float::rsqrt(a, b));
+                self.r.fpr[fd] = self.id(ee_rsqrt(a, b));
                 lat = FRSQRT_CYCLES;
             }
             AbsS => self.r.fpr[fd] = a & MAX,
             MovS => self.r.fpr[fd] = a,
             NegS => self.r.fpr[fd] = a ^ SIGN,
-            AddaS => self.r.acc = self.ou(float::add(a, b)),
-            SubaS => self.r.acc = self.ou(float::sub(a, b)),
-            MulaS => self.r.acc = self.ou(float::mul(a, b)),
-            MaddS => self.r.fpr[fd] = self.ou(float::madd(acc, a, b)),
-            MsubS => self.r.fpr[fd] = self.ou(float::msub(acc, a, b)),
-            MaddaS => self.r.acc = self.ou(float::madd(acc, a, b)),
-            MsubaS => self.r.acc = self.ou(float::msub(acc, a, b)),
+            AddaS => self.r.acc = self.ou(float::add_no_sticky(a, b)),
+            SubaS => self.r.acc = self.ou(float::sub_no_sticky(a, b)),
+            MulaS => self.r.acc = self.ou(ee_mul(a, b)),
+            MaddS => self.r.fpr[fd] = self.ou(ee_madd(acc, a, b, false)),
+            MsubS => self.r.fpr[fd] = self.ou(ee_madd(acc, a, b, true)),
+            MaddaS => self.r.acc = self.ou(ee_madd(acc, a, b, false)),
+            MsubaS => self.r.acc = self.ou(ee_madd(acc, a, b, true)),
             // CVT.W.S: toward zero, saturating to 0x7FFF_FFFF / 0x8000_0000.
             CvtWS => self.r.fpr[fd] = float::ftoi(a, 0),
             // CVT.S.W: assumption: truncated like every other FPU result.
@@ -179,19 +260,17 @@ impl Ee {
         self.fdiv_wait(&[r], false, self.r.cycles)
     }
 
-    /// CFC1: FCR0 or FCR31; assumption: other numbers read 0.
+    /// The EE aliases each 16-register CFC1 selector bank to its FCR.
     pub(crate) fn cfc1(&self, n: usize) -> u32 {
-        match n {
-            0 => self.r.fcr0,
-            31 => self.r.fcr31,
-            _ => 0,
-        }
+        if n < 16 { self.r.fcr0 } else { self.r.fcr31 | FCR31_RESET }
     }
 
     /// CTC1: only FCR31's flag / condition bits are writable.
     pub(crate) fn ctc1(&mut self, n: usize, v: u32) {
         if n == 31 {
-            self.r.fcr31 = v & fcr::WRITABLE;
+            // CTC1 updates writable flags while the EE's fixed readback bits
+            // remain set; replacing the whole register loses those bits.
+            self.r.fcr31 = FCR31_RESET | (v & fcr::WRITABLE);
         }
     }
 }

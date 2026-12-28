@@ -4,6 +4,31 @@
 use crate::float::{self, FRes, MAX, ONE, SIGN};
 use crate::*;
 
+#[cfg(target_arch="x86_64")]
+#[test]
+fn checkpoint_masks_include_complete_groups_and_boundary_lanes() {
+    let mut vu = Vu::new(1);
+    let mut spare = Vu::new(1);
+    let mut touch = Touch::new();
+    spare.cycle = 73;
+    vu.cycle = 91;
+    for (q, at) in touch.written.iter_mut().enumerate() {
+        *at = if q < 129 || q >= 960 || q % 17 == 0 { 73 } else { 72 };
+        vu.data[q * 16..][..16].fill(42);
+    }
+    let log = spare.late.as_deref().unwrap().as_ptr();
+    vu.late.as_mut().unwrap()[0] = [9, 17];
+    vu.checkpoint_onto(&mut spare, &touch, std::iter::once(510..515));
+    assert_eq!(spare.late.as_deref().unwrap().as_ptr(), log);
+    assert_eq!(spare.late.as_ref().unwrap()[0], [9, 17]);
+    for (q, v) in spare.data.chunks_exact(16).enumerate() {
+        let copied = touch.written[q] >= 73 || (510..515).contains(&q);
+        assert_eq!(v, &[if copied {42} else {0};16]);
+    }
+    assert_eq!(spare.cycle, 91);
+    assert_eq!(written_since(&touch.written, 0), [u64::MAX; 16]);
+}
+
 // ---- a small assembler ---------------------------------------------------
 
 const X: u32 = 8;
@@ -189,6 +214,21 @@ fn add_is_exact_then_truncated() {
             "{a:08x} + {bb:08x}"
         );
     }
+}
+
+#[test]
+fn add_immediate_forgets_what_it_shifts_out() {
+    let i = |a, b| (float::add_immediate(a, b).v, float::add_immediate(b, a).v);
+    // 29 places apart: nothing is left of the smaller one (Valkyrie
+    // Profile 2 checks it), while the exact sum truncates to one less.
+    assert_eq!(i(0xB3E2_A618, 0x4254_6666), (0x4254_6666, 0x4254_6666));
+    // 25 places; 24, where one bit is left of 1.5 of them.
+    assert_eq!(i(float::ONE, 0xB300_0000), (float::ONE, float::ONE));
+    assert_eq!(i(float::ONE, 0xB3C0_0000), (0x3F7F_FFFF, 0x3F7F_FFFF));
+    // The sum is not rounded up.
+    assert_eq!(i(float::ONE, 0x33C0_0000), (float::ONE, float::ONE));
+    // Neighbours add exactly.
+    assert_eq!(i(f(1.5), f(-0.75)), (f(0.75), f(0.75)));
 }
 
 #[test]
@@ -783,15 +823,15 @@ fn efu_results() {
     assert_eq!(run1(&mut vu, 0x70, v123, 0), f(14.0), "ESADD");
     assert_eq!(
         run1(&mut vu, 0x71, v123, 0),
-        float::div(ONE, f(14.0)).v,
+        f(1.0 / 14.0),
         "ERSADD"
     );
     let v345 = [f(3.0), f(4.0), 0, 0];
     assert_eq!(run1(&mut vu, 0x72, v345, 0), f(5.0), "ELENG");
     assert_eq!(
         run1(&mut vu, 0x73, v345, 0),
-        0x3E4C_CCCC,
-        "ERLENG = 0.2 truncated"
+        f(0.2),
+        "ERLENG"
     );
     assert_eq!(run1(&mut vu, 0x76, v123, 0), f(10.0), "ESUM");
     assert_eq!(run1(&mut vu, 0x78, v123, 3), f(2.0), "ESQRT of w");
@@ -800,8 +840,8 @@ fn efu_results() {
     let pio2 = f(std::f32::consts::FRAC_PI_2);
     assert_eq!(
         run1(&mut vu, 0x7C, [pio2, 0, 0, 0], 0),
-        0x3F7F_FFFF,
-        "ESIN(pi/2) just below 1"
+        ONE,
+        "ESIN(pi/2) to the nearest"
     );
     assert_eq!(run1(&mut vu, 0x7C, [0, 0, 0, 0], 0), 0, "ESIN(0)");
     assert_eq!(
@@ -820,23 +860,29 @@ fn efu_results() {
         "EATANxz"
     );
     assert_eq!(run1(&mut vu, 0x7E, [0, 0, 0, 0], 0), ONE, "EEXP(0)");
-    // Against the host's libm, within one unit (reference only).
+    // Against the host's libm over the ranges the manual gives for the
+    // approximations: sine within a quarter turn, arctangent from 0 to 1,
+    // the exponential from 0 on (reference only).
+    let mut worst = [0f64; 3];
     for k in 1..200 {
-        let x = k as f32 * 0.0123 - 1.2;
-        let close = |a: u32, b: f64| (a as i64 - float::from_f64(b) as i64).abs() <= 1;
-        assert!(
-            close(run1(&mut vu, 0x7C, [f(x), 0, 0, 0], 0), (x as f64).sin()),
-            "sin {x}"
-        );
-        assert!(
-            close(run1(&mut vu, 0x7D, [f(x), 0, 0, 0], 0), (x as f64).atan()),
-            "atan {x}"
-        );
-        assert!(
-            close(run1(&mut vu, 0x7E, [f(x), 0, 0, 0], 0), (-(x as f64)).exp()),
-            "exp {x}"
-        );
+        let x = k as f32 * 0.005;
+        for (n, (code, want)) in [
+            (0x7C, (x as f64 * 1.5).sin()),
+            (0x7D, (x as f64).atan()),
+            (0x7E, (-(x as f64)).exp()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = if n == 0 { x * 1.5 } else { x };
+            let got = f32::from_bits(run1(&mut vu, code, [f(input), 0, 0, 0], 0)) as f64;
+            worst[n] = worst[n].max((got - want).abs());
+        }
     }
+    assert!(
+        worst[0] < 2.0e-7 && worst[1] < 2.0e-7 && worst[2] < 2.0e-6,
+        "sin, atan, exp off by {worst:?}"
+    );
 }
 
 #[test]
@@ -1213,6 +1259,24 @@ fn xtop_xitop_and_xgkick() {
     assert_eq!(vu.run(100, &mut g), VuStop::Ended);
     assert_eq!((vu.vi[2], vu.vi[3]), (0x234, 0x167));
     assert_eq!(g.0, vec![(5, 0xCAFE)]);
+    // A transfer can straddle a scheduler deadline or a savestate.
+    // SQ in the next pair supplies the final word, the later SQ is too late.
+    load(&mut vu, &with_end(&[
+        (NOPU, lx(0x6C, 0, 0, 1)),
+        (NOPU, sq(15, 2, 0, 5)),
+        (NOPU, sq(15, 0, 0, 5)),
+    ]));
+    vu.vf[2][0] = 0xBEEF;
+    vu.start(0);
+    assert_eq!(vu.run(1, &mut g), VuStop::Budget);
+    assert_eq!(g.0.len(), 1);
+    let mut saved = aruan_snap::Writer::new();
+    vu.save(&mut saved);
+    let mut restored = vu1();
+    restored.load(&mut aruan_snap::Reader::new(&saved.buf)).unwrap();
+    restored.vi[1] = 0;
+    assert_eq!(restored.run(100, &mut g), VuStop::Ended);
+    assert_eq!(g.0, vec![(5, 0xCAFE), (5, 0xBEEF)]);
     let mut v0 = Vu::new(0);
     v0.itop = 0x1FF;
     exec(
@@ -1274,7 +1338,7 @@ fn reg_window_map() {
     let rd = |vu: &Vu, n: u16| vu.reg_read(0x400 + n)[0];
     assert_eq!(
         [rd(&vu, 0x32), rd(&vu, 0x31), rd(&vu, 0x34), rd(&vu, 0x35)],
-        [5, 6, ONE | 4, 2]
+        [5, 6, 4, 2]
     );
     assert_eq!([rd(&vu, 0x36), rd(&vu, 0x37), rd(&vu, 0x3A)], [1, 3, 7]);
     assert_eq!(vu.reg_read(0x400), [0, 0, 0, ONE]);
@@ -1407,7 +1471,7 @@ fn cfc2_ctc2_registers() {
     vu.ctc2(18, 0xFFFF_FFFF);
     assert_eq!(vu.cfc2(18), 0xFF_FFFF);
     vu.ctc2(20, 0xFFFF_FFFF);
-    assert_eq!(vu.cfc2(20), 0x3FFF_FFFF);
+    assert_eq!(vu.cfc2(20), 0x7F_FFFF, "the fraction alone is read");
     vu.ctc2(21, f(1.5));
     vu.ctc2(22, f(2.5));
     assert_eq!((vu.cfc2(21), vu.cfc2(22)), (f(1.5), f(2.5)));
@@ -1415,7 +1479,12 @@ fn cfc2_ctc2_registers() {
     assert_eq!(vu.cfc2(26), 0, "TPC is read only");
     vu.ctc2(27, 0x1_0010);
     assert_eq!(vu.cfc2(27), 0x10);
-    for r in [19, 23, 24, 25, 28, 29, 30, 31] {
+    // Two of the numbers without a register read a fixed pattern, whatever
+    // is written to them.
+    vu.ctc2(19, 1);
+    vu.ctc2(24, 1);
+    assert_eq!((vu.cfc2(19), vu.cfc2(24)), (0x2E30, 0x0C0C));
+    for r in [23, 25, 28, 29, 30, 31] {
         assert_eq!(vu.cfc2(r), 0);
     }
 }
@@ -1743,7 +1812,7 @@ fn division_and_root_of_normals_equal_the_host_rounding_toward_zero() {
                 let r = if root { _mm_sqrt_round_ss::<RZ>(x, y) } else { _mm_div_round_ss::<RZ>(x, y) };
                 _mm_cvtsi128_si32(_mm_castps_si128(r)) as u32
             }
-            unsafe { wide(a, b, root) }
+            wide(a, b, root)
         } else {
             unsafe {
                 let x = _mm_cvtsi32_si128(a as i32);

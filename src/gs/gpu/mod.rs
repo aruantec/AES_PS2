@@ -35,10 +35,15 @@
 //! Only `read_back` / `read_clut` (the EE reading GS memory, a savestate)
 //! wait for the GPU.
 
+mod alphas;
+mod canvas;
 pub mod present;
 mod phase;
+mod progress;
 mod record;
 mod surfaces;
+#[cfg(test)]
+mod canvas_tests;
 #[cfg(test)]
 mod tests;
 
@@ -88,16 +93,42 @@ const DRAW_SRC: &str = concat!(
 /// of the parts it marks as exact.
 fn scaled_src() -> String {
     let mut out = String::from(include_str!("swizzle.wgsl"));
-    let mut keep = true;
-    for line in include_str!("draw.wgsl").lines() {
-        match line {
-            "//<exact" => keep = false,
-            "//>exact" => keep = true,
-            _ if keep => { out.push_str(line); out.push('\n'); }
-            _ => {}
+    without(&mut out, include_str!("draw.wgsl"), &["exact"]);
+    out + include_str!("scaled.wgsl")
+}
+
+/// `text` without the parts between `//<name` and `//>name`.
+fn without(out: &mut String, text: &str, names: &[&str]) {
+    let mut skip = 0u32;
+    for line in text.lines() {
+        let mark = |sign: &str| line.strip_prefix(sign).and_then(|name| names.iter().position(|n| *n == name));
+        if let Some(i) = mark("//<") {
+            skip |= 1 << i;
+        } else if let Some(i) = mark("//>") {
+            skip &= !(1 << i);
+        } else if skip == 0 {
+            out.push_str(line);
+            out.push('\n');
         }
     }
-    out + include_str!("scaled.wgsl")
+}
+
+/// The same functions for drawing on the canvas, where GS memory is only
+/// read: the parts that write it are left out, and plain loads replace the
+/// atomic ones, which no cache may answer.
+fn canvas_src() -> String {
+    let mut out = String::new();
+    for text in [include_str!("draw.wgsl"), include_str!("scaled.wgsl")] {
+        without(&mut out, text, &["exact", "writes"]);
+    }
+    let out = out
+        .replace("read_write> nat: array<atomic<u32>>", "read> nat: array<u32>")
+        .replace("read_write> him: array<atomic<u32>>", "read> him: array<u32>")
+        .replace("read_write> cluts", "read> cluts")
+        .replace("atomicLoad(&", "(")
+        // A texture may lie in a sheet.
+        .replacen("    if (place >> 31u) != 0u {", "    if TEX == 3u {\n        raw = leaf_raw(psm, x, y, j);\n    } else if (place >> 31u) != 0u {", 1);
+    format!("enable dual_source_blending;\n{}{out}{}", include_str!("swizzle.wgsl"), include_str!("canvas.wgsl"))
 }
 const PRESENT_SRC: &str = concat!(include_str!("swizzle.wgsl"), include_str!("present.wgsl"));
 
@@ -125,6 +156,10 @@ pub struct Core {
     #[cfg(test)]
     draw_module: wgpu::ShaderModule,
     surfaces: Option<surfaces::Programs>,
+    canvas: Option<canvas::Programs>,
+    /// The pipeline cache and where it is stored.
+    kept: Option<(wgpu::PipelineCache, PathBuf)>,
+    keeping: AtomicBool,
     triangles: Option<(wgpu::RenderPipeline, wgpu::TextureView)>,
     k_draw: wgpu::ComputePipeline,
     k_broad: wgpu::ComputePipeline,
@@ -333,6 +368,12 @@ pub fn warming() -> bool {
     CORE.get().is_none() && WARMING.load(Ordering::Acquire)
 }
 
+/// How far a `warm_up` is with the shaders, 0 to 1: a first start compiles
+/// them all, which takes a while. `None` when there is none under way.
+pub fn warm_up_progress() -> Option<f32> {
+    if warming() { progress::part() } else { None }
+}
+
 /// The software renderer is forced by `AES_PS2_RENDERER=software`.
 pub fn forced_software() -> bool {
     std::env::var("AES_PS2_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("software"))
@@ -410,6 +451,9 @@ impl Core {
         let hardware = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
             && std::env::var_os("AES_PS2_COMPUTE_ONLY").is_none();
         if native_math { feats |= wgpu::Features::SHADER_F64; }
+        let rasterizer = hardware && adapter.features().contains(canvas::Programs::features())
+            && limits.max_texture_dimension_2d >= 8192 && std::env::var_os("ARUANPS2_NO_CANVAS").is_none();
+        if rasterizer { feats |= canvas::Programs::features(); }
         if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
             feats |= wgpu::Features::PIPELINE_CACHE;
         }
@@ -517,7 +561,7 @@ impl Core {
         });
         let scaled_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gs scaled"),
-            source: wgpu::ShaderSource::Wgsl((scaled_src() + "\n" + include_str!("surfaces.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl((scaled_src() + "\n" + include_str!("surfaces.wgsl") + "\n" + include_str!("settle.wgsl")).into()),
         });
         let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gs present"),
@@ -581,19 +625,24 @@ impl Core {
         ));
         let (draw, present) = ((&draw_layout, &draw_module), (&present_layout, &present_module));
         let fine = (&draw_layout, &scaled_module);
-        let (surfaces, triangles, [s0, s1, s2, s3, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
+        // With roughly the seconds each of them takes.
+        let kernels = [
+            (fine, "rectangles", 1.5), (fine, "draw", 4.5), (fine, "broad", 4.5), (fine, "effect", 4.5),
+            (draw, "rectangles", 2.0), (draw, "draw", 9.5), (draw, "broad", 9.0), (draw, "effect", 9.5),
+            (draw, "clut", 0.1), (draw, "upload", 0.1), (draw, "copy", 0.3), (draw, "expand", 0.1), (draw, "reduce", 0.1), (draw, "fork", 0.1),
+            (present, "pcrtc", 0.2), (present, "deint", 0.1), (present, "resample", 0.1), (present, "post", 0.1),
+        ];
+        progress::expect(kernels.iter().map(|k| k.2).sum::<f32>() + if hardware { 3.0 + 9.5 } else { 0.0 }
+            + if rasterizer { canvas::Programs::weight() } else { 0.0 });
+        let (surfaces, canvas, triangles, [s0, s1, s2, s3, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
             k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
-            let programs = s.spawn(|| hardware.then(|| surfaces::Programs::new(&device,&draw_bgl,&draw_layout,&scaled_module,cache.as_ref())));
-            let triangles = s.spawn(triangles);
+            let programs = s.spawn(|| hardware.then(|| progress::make(3.0, || surfaces::Programs::new(&device,&draw_bgl,&draw_layout,&scaled_module,cache.as_ref()))));
+            let canvas = s.spawn(|| rasterizer.then(|| canvas::Programs::new(&device, &draw_bgl, &scaled_module, canvas_src(), cache.clone())));
+            let triangles = s.spawn(|| progress::make(9.5, triangles));
             let make = &make;
-            let kernels = [
-                (fine, "rectangles"), (fine, "draw"), (fine, "broad"), (fine, "effect"),
-                (draw, "rectangles"), (draw, "draw"), (draw, "broad"), (draw, "effect"),
-                (draw, "clut"), (draw, "upload"), (draw, "copy"), (draw, "expand"), (draw, "reduce"), (draw, "fork"),
-                (present, "pcrtc"), (present, "deint"), (present, "resample"), (present, "post"),
-            ].map(|((layout, module), e)| s.spawn(move || make(layout, module, e)));
+            let kernels = kernels.map(|((layout, module), e, weight)| s.spawn(move || progress::make(weight, || make(layout, module, e))));
             let join = "a GPU kernel thread panicked";
-            (programs.join().expect(join), triangles.join().expect(join), kernels.map(|k| k.join().expect(join)))
+            (programs.join().expect(join), canvas.join().expect(join), triangles.join().expect(join), kernels.map(|k| k.join().expect(join)))
         });
         let tabs_data = swizzle_tables();
         let tabs = device.create_buffer(&wgpu::BufferDescriptor {
@@ -609,11 +658,13 @@ impl Core {
             "gpu: kernels compiled in {:.1}s",
             t0.elapsed().as_secs_f32()
         ));
-        if let (Some(c), Some(p)) = (&cache, &cache_path)
+        let kept = cache.zip(cache_path);
+        if let Some((c, p)) = &kept
             && let Some(data) = c.get_data()
         {
             store_pipeline_cache(p, &data);
         }
+        if let Some(c) = &canvas { c.made.store(0, Ordering::Relaxed); }
         if let Some(e) = error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Err(format!("GPU kernels: {e}"));
         }
@@ -632,6 +683,7 @@ impl Core {
             draw_module,
             triangles,
             surfaces,
+            canvas,
             k_draw,
             k_broad,
             k_effect,
@@ -648,8 +700,28 @@ impl Core {
             k_resample,
             k_post,
             tabs,
+            kept,
+            keeping: AtomicBool::new(false),
             pipeline_time: t0.elapsed(),
         })
+    }
+
+    /// Pipelines made while a game runs are there for the next start as well:
+    /// stores the cache again, some seconds after the last of them.
+    fn keep_pipelines(self: &Arc<Self>) {
+        let made = |c: &Core| c.canvas.as_ref().map_or(0, |c| c.made.load(Ordering::Relaxed));
+        if made(self) == 0 || self.kept.is_none() || self.keeping.swap(true, Ordering::AcqRel) { return; }
+        let core = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                let n = made(&core);
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if made(&core) == n { break; }
+            }
+            if let Some(c) = &core.canvas { c.made.store(0, Ordering::Relaxed); }
+            if let Some((c, p)) = &core.kept && let Some(data) = c.get_data() { store_pipeline_cache(p, &data); }
+            core.keeping.store(false, Ordering::Release);
+        });
     }
 
     fn failed(&self) -> Option<String> {
@@ -709,6 +781,8 @@ pub struct Picture {
     pub w: usize,
     pub h: usize,
     pub k: u32,
+    /// `PresentOpts::tag` of its field.
+    pub tag: u64,
 }
 
 // Keep at most one spare scanout allocation. A frame still referenced
@@ -731,6 +805,7 @@ struct Pending {
     w: usize,
     h: usize,
     k: u32,
+    tag: u64,
     mapped: Arc<AtomicBool>,
 }
 
@@ -881,10 +956,16 @@ pub struct GsGpu {
     cluts: Option<Slot>,
     params: Option<Slot>,
     bind: Option<wgpu::BindGroup>,
+    /// The same buffers, read only, for drawing on the canvas, and its
+    /// textures.
+    canvas_bind: Option<wgpu::BindGroup>,
+    sheets: canvas::Textures,
     rec: Recorder,
     targets: Option<surfaces::Targets>,
     layer_epoch: u32,
     layers: bool,
+    /// Draw on the canvas what it can draw. Off, the kernels do it all.
+    rasterize: bool,
     op_words: Vec<u8>,
     // Presentation.
     pics: [Option<Slot>; 2],
@@ -967,10 +1048,13 @@ impl GsGpu {
             cluts: None,
             params: None,
             bind: None,
+            canvas_bind: None,
+            sheets: Default::default(),
             rec: Recorder::new(),
             targets: None,
             layer_epoch: 0,
             layers: std::env::var_os("ARUANPS2_NO_LAYERS").is_none(),
+            rasterize: true,
             op_words: Vec::new(),
             pics: [None, None],
             prev: None,
@@ -1061,6 +1145,7 @@ impl GsGpu {
 
     /// Brings native memory up to date after draws at k x.
     fn reduce(&mut self) {
+        self.settle(None);
         if !std::mem::take(&mut self.stale) { return; }
         self.promote(record::Pages::full());
         self.rec.drawn = Default::default();
@@ -1106,9 +1191,9 @@ impl GsGpu {
             }
         }
         let e = entry;
-        self.bind = Some(dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = |layout: &wgpu::BindGroupLayout| dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gs draw"),
-            layout: &self.core.draw_bgl,
+            layout,
             entries: &[
                 e(0, &self.nat),
                 e(1, &self.him),
@@ -1127,7 +1212,25 @@ impl GsGpu {
                     }),
                 },
             ],
-        }));
+        });
+        self.bind = Some(bind(&self.core.draw_bgl));
+        self.canvas_bind = self.core.canvas.as_ref().map(|c| bind(&c.layout));
+    }
+
+    /// Pages of the canvas back into the sample planes, for somebody who
+    /// needs them between two submissions (`None`: all).
+    fn settle(&mut self, pages: Option<&record::Pages>) {
+        if !self.rec.canvas.late() { return; }
+        self.rec.begin(self.k);
+        self.rec.settle(pages);
+        if self.rec.ops.is_empty() { return; }
+        let dev = self.core.device.clone();
+        self.sheets.prepare(self.core.canvas.as_ref().unwrap(), &self.rec.canvas, &self.rec.ops);
+        let words = bytes(&self.rec.stream);
+        if ensure(&dev, &mut self.stream, words.len() as u64, STORAGE, "gs stream") { self.bind = None; }
+        self.core.queue.write_buffer(buf(&self.stream), 0, words);
+        let ops: Vec<_> = self.rec.ops.iter().map(|o| (o.kernel, o.p, o.groups)).collect();
+        self.run_ops(&ops);
     }
 
     /// Runs (kernel, params, workgroups) ops in order, with the record
@@ -1173,7 +1276,7 @@ impl GsGpu {
             match k { Kernel::Rect => return rect, Kernel::Draw => return draw, Kernel::Broad => return broad, Kernel::Effect => return effect, _ => {} }
         }
         match k {
-            Kernel::Triangles => unreachable!("render pass"),
+            Kernel::Triangles | Kernel::Fetch | Kernel::Settle | Kernel::Carry | Kernel::Unpack | Kernel::Mesh => unreachable!("not a kernel of the tiles"),
             Kernel::Rect => &self.core.k_rect,
             Kernel::Draw => &self.core.k_draw,
             Kernel::Broad => &self.core.k_broad,
@@ -1191,11 +1294,23 @@ impl GsGpu {
         let mut compute = None;
         let bind = self.bind.as_ref().expect("gs bind group");
         let mut last: Option<Kernel> = None;
+        // The canvas stays open over the draws that follow each other.
+        let mut canvas: Option<canvas::Open> = None;
         for (i, (kern, groups, scale, base, words)) in ops.enumerate() {
             if groups == 0 {
                 continue;
             }
             let tag = if scale>1 && matches!(kern,Kernel::Draw|Kernel::Rect) {self.rec.ops[i].p[15]} else {0};
+            if matches!(kern, Kernel::Fetch | Kernel::Carry | Kernel::Mesh) {
+                drop(compute.take());
+                last = None;
+                let (programs, op, cuts) = (self.core.canvas.as_ref().unwrap(), &self.rec.ops[i], &self.rec.canvas.cuts);
+                if canvas.as_ref().is_some_and(|c| !c.takes(op, cuts)) { canvas = None; }
+                canvas.get_or_insert_with(|| canvas::Open::new(enc, &self.sheets, op))
+                    .draw(programs, &self.sheets, self.canvas_bind.as_ref().unwrap(), (i as u64 * OP_STRIDE) as u32, op, cuts);
+                continue;
+            }
+            drop(canvas.take());
             if matches!(tag, surfaces::LAYER | surfaces::ORDERED) {
                 drop(compute.take());
                 last=None;
@@ -1237,6 +1352,18 @@ impl GsGpu {
                 label: Some("gs"),
                 timestamp_writes: None,
             }).forget_lifetime());
+            if kern == Kernel::Settle {
+                last = None;
+                self.core.canvas.as_ref().unwrap().settle(pass, &self.sheets, bind, (i as u64 * OP_STRIDE) as u32, &self.rec.ops[i]);
+                continue;
+            }
+            if kern == Kernel::Unpack {
+                last = None;
+                pass.set_pipeline(self.core.surfaces.as_ref().unwrap().unpack());
+                pass.set_bind_group(0, bind, &[(i as u64 * OP_STRIDE) as u32]);
+                pass.dispatch_workgroups(groups.min(65535), 1, 1);
+                continue;
+            }
             if let Some(program) = self.core.surfaces.as_ref().and_then(|s| s.specialized(tag)) {
                 pass.set_pipeline(program);
                 last=None;
@@ -1256,6 +1383,7 @@ impl GsGpu {
         let k = self.k;
         self.rec.triangle_pass = self.core.triangles.is_some();
         self.rec.layers = self.layers;
+        self.rec.canvas.on = self.rasterize && self.core.canvas.is_some() && self.rec.scaled_only && self.rec.relaxed && k > 1;
         self.rec.begin(k);
         for e in events {
             self.rec.event(e);
@@ -1323,8 +1451,12 @@ impl GsGpu {
             STORAGE,
             "gs stream",
         );
+        if let Some(programs) = &self.core.canvas {
+            self.sheets.prepare(programs, &self.rec.canvas, &self.rec.ops);
+        }
         // CLUT slots: keep slot 0 (the palette carried in) when growing.
         for op in &mut self.rec.ops {
+            if matches!(op.kernel, Kernel::Unpack | Kernel::Mesh) { op.p[14] = (self.rec.clut_slot + 1) * 512; }
             if op.kernel == Kernel::Draw && matches!(op.p[15], surfaces::LAYER | surfaces::ORDERED) {
                 if op.p[15] == surfaces::LAYER {
                     if self.targets.is_none() {
@@ -1391,6 +1523,7 @@ impl GsGpu {
             enc.copy_buffer_to_buffer(&self.clut_tmp, 0, buf(&self.cluts), 0, 2048);
         }
         self.core.queue.submit([enc.finish()]);
+        self.core.keep_pipelines();
     }
 
     fn read_buffer(&self, src: &wgpu::Buffer, dst: &wgpu::Buffer, size: u64) -> Vec<u8> {
@@ -1400,6 +1533,12 @@ impl GsGpu {
         });
         enc.copy_buffer_to_buffer(src, 0, dst, 0, size);
         self.core.queue.submit([enc.finish()]);
+        self.with_readback(dst, size, |data| data.to_vec())
+            .unwrap_or_else(|| vec![0; size as usize])
+    }
+
+    fn with_readback<T>(&self, dst: &wgpu::Buffer, size: u64, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let dev = &self.core.device;
         let slice = dst.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let start = self.measure_waits.then(std::time::Instant::now);
@@ -1407,12 +1546,9 @@ impl GsGpu {
         if let Some(start) = start {
             self.readback_poll_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let out = slice
-            .get_mapped_range()
-            .map(|v| v.to_vec())
-            .unwrap_or_else(|_| vec![0; size as usize]);
+        let result = slice.get_mapped_range().ok().map(|data| read(&data));
         dst.unmap();
-        out
+        result
     }
 
     /// Native local memory as the game sees it (waits for the GPU): the
@@ -1422,11 +1558,75 @@ impl GsGpu {
         self.read_buffer(&self.nat, &self.rb_native, MEM_SIZE as u64)
     }
 
+    /// A local-to-host transfer reads swizzled memory, never the palette.
+    /// Keep disjoint rows packed in the staging buffer for a single wait.
+    /// Full synchronizations still own the stale flag and the drawn set.
+    pub(crate) fn sync_transfer(&mut self, gs: &mut Gs) {
+        const PAGE: u64 = 8192;
+        let t = gs.xfer;
+        if t.dir != super::transfer::XFER_LOCAL_TO_HOST || t.w == 0 || t.h == 0
+            || t.sx.saturating_add(t.w) > 2048 || t.sy.saturating_add(t.h) > 2048
+        {
+            return self.sync_to(gs);
+        }
+        let mut pages = record::Pages::default();
+        record::rect_pages(&mut pages, t.bp, t.bw, t.psm, t.sx, t.sy, t.sx+t.w-1, t.sy+t.h-1);
+        let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+        for page in pages.list() {
+            let at = page as u64 * PAGE;
+            if let Some(last) = runs.last_mut() && last.end == at {
+                last.end += PAGE;
+            } else {
+                runs.push(at..at + PAGE);
+            }
+        }
+        if runs.is_empty() || runs.len() > 64 { return self.sync_to(gs); }
+        self.settle(Some(&pages));
+        if self.stale {
+            // Deferred native uploads must reach plane zero before reduction.
+            let mut ops = self.rec.promote(pages);
+            for span in &runs {
+                let mut p = [0; 16];
+                p[0] = (span.start / 4) as u32;
+                p[15] = self.k * self.k;
+                ops.push((Kernel::Reduce, p, ((span.end - span.start) / (4 * 64)) as u32));
+            }
+            self.run_ops(&ops);
+        }
+        let dev = &self.core.device;
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gs transfer pages"),
+        });
+        let mut size = 0;
+        for span in &runs {
+            let len = span.end - span.start;
+            enc.copy_buffer_to_buffer(&self.nat, span.start, &self.rb_native, size, len);
+            size += len;
+        }
+        self.core.queue.submit([enc.finish()]);
+        let mapped = self.with_readback(&self.rb_native, size, |data| {
+            let mut pos = 0;
+            for span in runs {
+                let dst = &mut gs.mem[span.start as usize..span.end as usize];
+                dst.copy_from_slice(&data[pos..pos + dst.len()]);
+                pos += dst.len();
+            }
+        });
+        if mapped.is_none() { self.sync_to(gs); }
+    }
+
     /// Every sample plane (k > 1), word w of plane j at w * k * k + j.
     #[cfg(test)]
     pub(crate) fn read_planes(&mut self) -> Vec<u32> {
+        self.read_pages(512)
+    }
+
+    /// The same of the first pages.
+    #[cfg(test)]
+    pub(crate) fn read_pages(&mut self, pages: u64) -> Vec<u32> {
+        self.settle(None);
         self.promote(record::Pages::full());
-        let size = him_size(self.k);
+        let size = him_size(self.k) / 512 * pages;
         let rb = self.core.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gs planes read back"),
             size,
@@ -1552,7 +1752,7 @@ impl GsGpu {
             pp[slot * OP_STRIDE as usize..slot * OP_STRIDE as usize + b.len()].copy_from_slice(b);
         };
         let pm = super::regs::Pmode::from(c.pmode);
-        if self.rec.deferred_pages() {
+        if self.rec.deferred_pages() || self.rec.canvas.late() {
             let mut display = record::Pages::default();
             for (enabled, fb, d) in [(pm.en1, c.dispfb1, c.display1), (pm.en2, c.dispfb2, c.display2)] {
                 if !enabled { continue; }
@@ -1561,6 +1761,7 @@ impl GsGpu {
                 record::rect_pages(&mut display, fb.fbp * 32, fb.fbw, fb.psm, fb.dbx, fb.dby,
                     fb.dbx + (d.dw + l.hu) / (d.magh + 1), fb.dby + (d.dh + l.vu) / (d.magv + 1));
             }
+            self.settle(Some(&display));
             self.promote(display);
         }
         let mut pc = [0u32; 48];
@@ -1747,6 +1948,7 @@ impl GsGpu {
             w: ow,
             h: oh,
             k,
+            tag: o.tag,
             mapped,
         });
         // At most two pictures in flight: older ones are waited for.
@@ -1835,7 +2037,7 @@ impl GsGpu {
             }
         }
         p.buf.unmap();
-        (Picture { texture:p.texture, pixels: Arc::new(px), w: p.w, h: p.h, k: p.k }, p.buf, poll_ns)
+        (Picture { texture:p.texture, pixels: Arc::new(px), w: p.w, h: p.h, k: p.k, tag: p.tag }, p.buf, poll_ns)
     }
 
     /// The newest finished picture without waiting (older finished ones

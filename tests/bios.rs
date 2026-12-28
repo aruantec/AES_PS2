@@ -102,13 +102,24 @@ fn shows_the_boot_logo() {
     }
     for extras in [true, false] {
         let mut p = Ps2::load_with_bios(None, files(extras)).unwrap();
-        run(&mut p, 100);
-        assert_ne!(p.bus.gs.pmode & 3, 0, "a read circuit is on");
-        // White lettering across the upper half of the picture.
-        let white = count(&p, 100, 95, 540, 125, |r, g, b| {
-            r > 180 && g > 180 && b > 180
+        // The lettering fades in. On SCPH-10000 field 100 is still dim.
+        // Require the same bright lettering on two consecutive fields so
+        // a single flash or one interlaced field cannot pass the check.
+        run(&mut p, 89);
+        let mut previous = false;
+        let mut peak = 0;
+        let visible = (90..=150).any(|_| {
+            p.run_frame();
+            let white = count(&p, 100, 95, 540, 125, |r, g, b| {
+                r > 180 && g > 180 && b > 180
+            });
+            peak = peak.max(white);
+            let current = p.bus.gs.pmode & 3 != 0 && white > 300;
+            let pair = previous && current;
+            previous = current;
+            pair
         });
-        assert!(white > 300, "logo text pixels: {white}");
+        assert!(visible, "boot logo peak {peak} pixels, extras={extras}");
     }
 }
 
@@ -135,18 +146,37 @@ fn reaches_the_system_menu() {
 }
 
 /// Milestone (d), first step: with a PlayStation 2 disc in the drive the
-/// BIOS reads it (volume descriptor, root directory, SYSTEM.CNF) and its
-/// browser lists it as a PlayStation 2 disc (yellow label, top right).
-/// Booting the game itself is an open item (see AGENTS.md).
+/// BIOS reads it and either displays the disc in the browser or boots
+/// directly through the PlayStation 2 disc logo into the loader.
 #[test]
 #[ignore]
-fn lists_the_disc_in_the_browser() {
+fn recognizes_the_disc_in_the_browser_or_boots_it() {
     let (Some(_), Some(game)) = (bios(), std::env::var_os("PS2_GAME").map(PathBuf::from)) else {
         eprintln!("PS2_BIOS / PS2_GAME not set: skipped");
         return;
     };
     let mut p = Ps2::load_with_bios(Some(&game), files(true)).unwrap();
-    run(&mut p, 1500);
+    // A bootable disc can bypass the browser. Require the firmware's
+    // disc-logo read, visible centered lettering and the subsequent
+    // transition back to disc reads. A black screen or ID retry alone
+    // must not satisfy the direct-boot path.
+    let mut logo_read = false;
+    let mut logo_visible = false;
+    let mut direct = false;
+    for _ in 0..1500 {
+        p.run_frame();
+        logo_read |= p.firmware_logo_active();
+        if logo_read && !logo_visible && p.bus.gs.pmode & 3 != 0 {
+            let (_, w, h) = p.framebuffer();
+            logo_visible = count(&p, w / 5, h * 2 / 5, w * 4 / 5, h * 2 / 3, |r, g, b| {
+                r > 180 && g > 180 && b > 180
+            }) > 1000;
+        }
+        if logo_visible && p.needs_disc_loader() && p.bus.cdvd.pos > 16 {
+            direct = true;
+            break;
+        }
+    }
     let t = p.bus.cdvd.disc_type;
     assert!(
         t == cdvd::DISC_PS2_DVD || t == cdvd::DISC_PS2_CD,
@@ -159,7 +189,8 @@ fn lists_the_disc_in_the_browser() {
     let yellow = count(&p, 380, 26, 630, 46, |r, g, b| {
         r > 180 && g > 180 && b < 110
     });
-    assert!(yellow > 60, "disc label pixels: {yellow}");
+    assert!(direct || yellow > 60,
+        "disc label pixels: {yellow}, disc logo read={logo_read}, visible={logo_visible}");
 }
 
 /// Two machines from the same dump run identically, and a savestate

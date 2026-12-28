@@ -97,6 +97,8 @@ pub(super) struct Wait {
     pub limit: u64,
     /// The loop reads device registers.
     pub devices: bool,
+    /// What the data cache hid at the proof (`crate::dcache`).
+    apart: u64,
     last: u32,
     skip: [u8; 256],
     back: [u8; 256],
@@ -122,6 +124,7 @@ impl Default for Wait {
             trips: 0,
             limit: 0,
             devices: false,
+            apart: 0,
             last: 0,
             skip: [0; 256],
             back: [0; 256],
@@ -247,6 +250,7 @@ impl Wait {
 
     fn try_prove(&mut self, ee: &Ee, bus: &mut Bus) -> Option<()> {
         if !ee.quiet() || bus.trace.is_some() { return None; }
+        self.apart = bus.dcache.turn();
         self.from = (ee.pc, ee.next_pc, ee.in_delay);
         self.start = ee.cycles;
         self.slots.clear();
@@ -299,6 +303,7 @@ impl Wait {
         if va & (size - 1) != 0 { return None; }
         let (pa, scratch) = ee.native_address(va, store)?;
         if scratch { return Some(Place::Scratch(pa)); }
+        if crate::jit::under_cache(ee, bus, va, pa, size) { return None; }
         if pa < RAM_WINDOW_END {
             let at = pa & RAM_MASK;
             return ((at + size) as usize <= bus.ram.len()).then_some(Place::Ram(at));
@@ -490,6 +495,7 @@ impl Wait {
     /// At the service point `now`: everything the loop depends on is as it
     /// was, so the EE can stand in it until the next one.
     pub fn holds(&mut self, now: u64, bus: &mut Bus, scratch: &[u8]) -> bool {
+        if self.apart != bus.dcache.turn() { return false; }
         if self.pages.iter().any(|&(pa, stamp)| bus.ram.protect(pa) != stamp) { return false; }
         for s in &self.slots {
             let v = read(s.place, s.size, bus, scratch);

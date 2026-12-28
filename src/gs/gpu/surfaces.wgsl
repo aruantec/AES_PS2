@@ -101,7 +101,7 @@ fn indexed_color(w: W3) -> vec4<i32> {
     let top = unpack(cluts[a0+x0])*(16-fu) + unpack(cluts[a0+x1])*fu;
     let bottom = unpack(cluts[a1+x0])*(16-fu) + unpack(cluts[a1+x1])*fu;
     let texel = (top*(16-fv) + bottom*fv) >> vec4<u32>(8u);
-    return tfx(pack(vec4<u32>(texel)), a.c);
+    return tfx(texel, a.c);
 }
 
 @fragment

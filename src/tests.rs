@@ -64,6 +64,26 @@ fn run_dma(b: &mut Bus, s: &mut [u8]) -> u64 {
     b.dma_run(s, 10_000)
 }
 
+#[test]
+fn ee_iteration_deadline_boundaries() {
+    let mut p=Ps2::new();
+    let now=p.ee.cycles;
+    for distance in [32,52,53,54] {
+        assert_eq!(p.test_ee_deadline(now,now+distance),now+distance);
+        let fits=p.test_ee_deadline(now,now+distance).saturating_sub(now)>=53;
+        assert_eq!(fits,distance>=53,"distance={distance}");
+    }
+
+    // A running VIF1 producer makes the real scheduler cap its EE interval
+    // at one FIFO, which is 16 QW * 2 EE cycles per bus clock = 32 cycles.
+    p.bus.dmac.write(D_CTRL,CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1]+MADR,0x2000);
+    p.bus.dmac.write(CH_BASE[CH_VIF1]+QWC,64);
+    start(&mut p.bus,CH_VIF1,CHCR_DIR);
+    assert_eq!(p.test_ee_deadline(now,now+1024),now+32);
+    assert!(p.test_ee_deadline(now,now+1024).saturating_sub(now)<53);
+}
+
 fn gif_tag(nloop: u32, eop: bool, flg: u32, nreg: u32, regs: u64) -> [u32; 4] {
     let lo = nloop as u64 | (eop as u64) << 15 | (flg as u64) << 58 | (nreg as u64 & 15) << 60;
     [
@@ -363,7 +383,7 @@ fn channel_registers_read_back_masked() {
     d.write(base + TADR, 0x0000_5678);
     d.write(base + SADR, 0xFFFF);
     d.write(base + ASR0, 0x123F);
-    assert_eq!(d.read(base + MADR), 0x8000_1230);
+    assert_eq!(d.read(base + MADR), 0x0000_1230);
     assert_eq!(d.read(base + QWC), 0x2345);
     assert_eq!(d.read(base + TADR), 0x5670);
     assert_eq!(d.read(base + SADR), 0x3FF0);
@@ -475,7 +495,10 @@ fn ipu_output_in_bulk_matches_single_quadwords() {
     let bulk = run(false);
     assert_eq!(bulk.0, 148);
     assert_eq!(bulk.2 >> 4 & 15, 8, "28 quadwords stay in the IPU, its FIFO shows 8");
-    assert_eq!(bulk, run(true));
+    // The bitstream does not wait for the slots, so only the bulk run counts
+    // every quadword.
+    let single = run(true);
+    assert_eq!((bulk.1, bulk.2, bulk.3), (single.1, single.2, single.3));
 }
 
 #[test]
@@ -608,6 +631,62 @@ fn ipu_top_shows_the_bits_left_when_the_input_runs_dry() {
     assert_eq!(b.read32(IPU_CMD + 0x34), 0);
 }
 
+/// A movie player starts the bitstream and takes the first start code from
+/// IPU_CMD without waiting: whatever else is on the bus, the bits are there.
+#[test]
+fn ipu_has_its_first_bits_before_a_running_upload_goes_on() {
+    let mut b = dma_bus();
+    let mut s = spr();
+    b.ram[0x4000..0x4004].copy_from_slice(&[0, 0, 1, 0xb3]);
+    for (c, a) in [(CH_GIF, 0x8000), (CH_IPU_TO, 0x4000)] {
+        b.write32(IPU_CMD, 0);
+        b.dmac.write(CH_BASE[c] + MADR, a);
+        b.dmac.write(CH_BASE[c] + QWC, 64);
+        start(&mut b, c, 0);
+    }
+    b.dma_run(&mut s, 1);
+    assert_eq!(b.read32(IPU_CMD), 0x1b3);
+}
+
+/// The DMAC reads memory while the EE's stores stay in its cache: a chain
+/// built over the running one does not reach it.
+#[test]
+fn a_started_chain_is_the_one_in_memory_at_the_start() {
+    let mark = |v: u32| [vcode(CMD_MARK, 0, v), 0, 0, 0];
+    let mut s = spr();
+    let mut b = dma_bus();
+    let list = |b: &mut Bus, v: u32| {
+        put_qw(&mut b.ram, 0x1000, [TAG_NEXT << 28 | 1, 0x1100, 0, 0]);
+        put_qw(&mut b.ram, 0x1010, mark(v));
+        put_qw(&mut b.ram, 0x1100, [TAG_END << 28 | 1, 0, 0, 0]);
+        put_qw(&mut b.ram, 0x1110, mark(v + 1));
+    };
+    list(&mut b, 1);
+    b.write32(CH_BASE[CH_VIF0] + TADR, 0x1000);
+    b.write32(CH_BASE[CH_VIF0] + CHCR, MOD_CHAIN << 2 | CHCR_DIR | CHCR_STR);
+    b.ram[0x1000..0x1200].fill(0xff);
+    run_dma(&mut b, &mut s);
+    assert!(!b.dmac.ch[CH_VIF0].running());
+    crate::machine::vif_run(&mut b, 0);
+    assert_eq!(b.vif0.mark, 2);
+    // A new start takes what is there then, and nothing is left over.
+    list(&mut b, 5);
+    b.write32(CH_BASE[CH_VIF0] + TADR, 0x1000);
+    b.write32(CH_BASE[CH_VIF0] + CHCR, MOD_CHAIN << 2 | CHCR_DIR | CHCR_STR);
+    run_dma(&mut b, &mut s);
+    crate::machine::vif_run(&mut b, 0);
+    assert_eq!(b.vif0.mark, 6);
+    // The scratchpad is not cached: there the last store counts.
+    put_qw(&mut s, 0x40, mark(8));
+    b.write32(CH_BASE[CH_VIF0] + MADR, 0x8000_0040);
+    b.write32(CH_BASE[CH_VIF0] + QWC, 1);
+    b.write32(CH_BASE[CH_VIF0] + CHCR, CHCR_DIR | CHCR_STR);
+    put_qw(&mut s, 0x40, mark(9));
+    run_dma(&mut b, &mut s);
+    crate::machine::vif_run(&mut b, 0);
+    assert_eq!(b.vif0.mark, 9);
+}
+
 // ---- DMAC transfers --------------------------------------------------------
 
 #[test]
@@ -629,6 +708,55 @@ fn normal_mode_moves_qwc_quadwords_and_sets_cis() {
     assert_eq!((ch.qwc, ch.madr, ch.sadr), (0, 0x1030, 0x130));
     assert!(!ch.running());
     assert_eq!(b.dmac.stat & STAT_CIS, 1 << CH_SPR_TO);
+}
+
+#[test]
+fn adaptive_spr_copy_survives_ee_buffer_reuse_at_different_phases() {
+    for jit in [false, true] {
+        for phase in [0, 1, 2, 3, 5, 8, 15, 23] {
+            let mut p = Ps2::new();
+            p.set_recompilers(jit);
+            crate::kernel::setup_tlb(&mut p.ee);
+            p.ee.jump(0x8000_0000 | PROG);
+            p.ee.gpr[8] = 0x7000_0000;
+            p.bus.write32(PROG + 64 * 4, 0xAD00_0000); // sw zero, 0(t0)
+            put_qw(&mut p.ee.scratchpad[..], 0, data(91));
+            p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+            p.bus.dmac.write(CH_BASE[CH_SPR_FROM] + MADR, 0x2000);
+            p.bus.dmac.write(CH_BASE[CH_SPR_FROM] + QWC, 1);
+            start(&mut p.bus, CH_SPR_FROM, 0);
+            if phase > 0 { p.run_cycles(phase); }
+            p.run_cycles(256);
+            assert_eq!(get_qw(&p.ee.scratchpad[..], 0)[0], 0);
+            assert_eq!(get_qw(&p.bus.ram, 0x2000), data(91), "jit={jit} phase={phase}");
+        }
+    }
+}
+
+#[test]
+fn scratchpad_gif_reads_before_the_ee_reuses_the_packet() {
+    for jit in [false, true] {
+        let mut p = Ps2::new();
+        p.set_recompilers(jit);
+        crate::kernel::setup_tlb(&mut p.ee);
+        for (i, q) in ad_packet(FOGCOL, 0x123).into_iter().enumerate() {
+            put_qw(&mut p.ee.scratchpad[..], 16 * i as u32, q);
+        }
+        // Start on a one-cycle slice. No bus clock yet. After 64 NOPs
+        // overwrite the payload in the same scratchpad buffer.
+        p.ee.jump(0x8000_0000 | PROG);
+        p.ee.gpr[8] = 0x7000_0000;
+        p.bus.write32(PROG + 64 * 4, 0xAD00_0010); // sw zero, 16(t0)
+        p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+        p.bus.dmac.write(CH_BASE[CH_GIF] + MADR, 0x8000_0000);
+        p.bus.dmac.write(CH_BASE[CH_GIF] + QWC, 2);
+        start(&mut p.bus, CH_GIF, CHCR_DIR);
+        p.run_cycles(1);
+        assert!(p.bus.dmac.ch[CH_GIF].running());
+        p.run_cycles(256);
+        assert_eq!(get_qw(&p.ee.scratchpad[..], 16)[0], 0);
+        assert_eq!(p.bus.gs.regs[FOGCOL as usize], 0x123, "jit={jit}");
+    }
 }
 
 #[test]
@@ -1315,16 +1443,16 @@ fn unpack_cases() -> Vec<UnpackCase> {
             2,
             false,
             vec![1, 2, 3, 4],
-            vec![[1, 2, 0, 0], [3, 4, 0, 0]],
+            vec![[1, 2, 1, 2], [3, 4, 3, 4]],
         ),
-        (0x65, 1, false, vec![0xFFFE_0002], vec![[2, m(-2), 0, 0]]),
-        (0x65, 1, true, vec![0xFFFE_0002], vec![[2, 0xFFFE, 0, 0]]),
+        (0x65, 1, false, vec![0xFFFE_0002], vec![[2, m(-2), 2, m(-2)]]),
+        (0x65, 1, true, vec![0xFFFE_0002], vec![[2, 0xFFFE, 2, 0xFFFE]]),
         (
             0x66,
             1,
             false,
             vec![0x0000_807F],
-            vec![[0x7F, m(-128), 0, 0]],
+            vec![[0x7F, m(-128), 0x7F, m(-128)]],
         ),
         (0x68, 1, false, vec![1, 2, 3], vec![[1, 2, 3, 0]]),
         (
@@ -1395,7 +1523,9 @@ fn unpack_data_sizes_round_to_words() {
     assert_eq!(data_vectors(10, 4, 2), 10);
     assert_eq!(data_vectors(10, 1, 3), 4);
     assert_eq!(data_vectors(5, 2, 4), 3);
-    assert_eq!(cycle_regs(0), (1, 1));
+    assert_eq!(cycle_regs(0), (256, 256));
+    assert_eq!(cycle_regs(4), (4, 256));
+    assert_eq!(cycle_regs(0x0101), (1, 1));
 }
 
 #[test]
@@ -1548,6 +1678,25 @@ fn unpack_skipping_and_filling_writes() {
     assert_eq!(r.qw(2), [7, 8, 9, 10]);
 }
 
+/// WL = 0 counts 256 vectors; both 0, as after a reset, write every one.
+#[test]
+fn unpack_with_a_write_cycle_of_zero() {
+    for cycle in [None, Some(0), Some(4)] {
+        let mut r = VifRig::new(1);
+        r.feed(&(0..16).map(|_| vcode(CMD_NOP, 0, 0)).collect::<Vec<_>>());
+        r.feed(&[vcode(CMD_STROW, 0, 0), 7, 8, 9, 10]);
+        if let Some(c) = cycle { r.feed(&[vcode(CMD_STCYCL, 0, c)]); }
+        r.feed(&[vcode(0x6C, 6, 0)]);
+        r.feed(&(0..if cycle == Some(4) { 16 } else { 24 }).collect::<Vec<u32>>());
+        r.feed(&[vcode(CMD_MARK, 0, 2)]);
+        assert_eq!(r.vif.mark, 2, "{cycle:?}: the command is through");
+        for i in 0..6 {
+            let want = if cycle == Some(4) && i >= 4 { [7, 8, 9, 10] } else { std::array::from_fn(|k| 4 * i + k as u32) };
+            assert_eq!(r.qw(i), want, "{cycle:?} row {i}");
+        }
+    }
+}
+
 #[test]
 fn unpack_mask_rows_and_columns() {
     let mut r = VifRig::new(0);
@@ -1588,6 +1737,7 @@ fn unpack_mask_rows_and_columns() {
 fn unpack_offset_and_difference_modes() {
     let mut r = VifRig::new(0);
     r.feed(&[
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_STROW, 0, 0),
         10,
         20,
@@ -1629,6 +1779,7 @@ fn vif1_double_buffer_and_flg() {
     let mut r = VifRig::new(1);
     r.vu = vu1_with_end_program();
     r.feed(&[
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_BASE, 0, 0x10),
         vcode(CMD_OFFSET, 0, 0x20),
         vcode(CMD_ITOP, 0, 0x55),
@@ -1659,7 +1810,7 @@ fn vif1_double_buffer_and_flg() {
     assert_eq!(r.vif.read(R_TOPS), 0x10, "DBF back to 0");
     // VIF0 has no TOPS: FLG is ignored there.
     let mut v0 = VifRig::new(0);
-    v0.feed(&[vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
+    v0.feed(&[vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_BASE, 0, 0x10), vcode(0x6C, 1, 0x8001), 1, 2, 3, 4]);
     assert_eq!(v0.qw(1), [1, 2, 3, 4]);
 }
 
@@ -1811,13 +1962,27 @@ fn ibit_interrupts_and_stalls_until_stc() {
     assert_eq!(r.vif.mark, 0);
     r.vif.write(R_FBRST, FBRST_STC);
     r.run();
-    assert_eq!(r.vif.mark, 4);
+    assert_eq!(r.vif.mark, 4, "what waited in the FIFO goes on");
     // MII masks the interrupt and the stall.
     let mut r = VifRig::new(0);
     r.vif.write(R_ERR, ERR_MII);
     r.feed(&[1 << 31 | vcode(CMD_NOP, 0, 0), vcode(CMD_MARK, 0, 4)]);
     assert!(!r.vif.irq);
     assert_eq!(r.vif.mark, 4);
+}
+
+/// Games put an interrupt in the middle of a list for VIF1 and go on with it:
+/// what already waits in the FIFO, and what comes during the stop, counts.
+#[test]
+fn vif1_keeps_what_waits_behind_an_interrupt() {
+    let mut r = VifRig::new(1);
+    r.feed(&[1 << 31 | vcode(CMD_NOP, 0, 0), vcode(CMD_MARK, 0, 4), vcode(CMD_BASE, 0, 7)]);
+    assert!(r.vif.irq && r.vif.stalled());
+    r.feed(&[vcode(CMD_ITOP, 0, 9)]);
+    assert_eq!((r.vif.mark, r.vif.base, r.vif.itops), (0, 0, 0));
+    r.vif.write(R_FBRST, FBRST_STC);
+    r.run();
+    assert_eq!((r.vif.mark, r.vif.base, r.vif.itops), (4, 7, 9));
 }
 
 #[test]
@@ -2103,7 +2268,7 @@ fn a_force_break_drops_the_packets_vu1_had_not_kicked_yet() {
         p.bus.dmac.write(CH_BASE[CH_VIF1] + QWC, q.len() as u32);
         start(&mut p.bus, CH_VIF1, CHCR_DIR);
         p.run_cycles(4096);
-        assert_eq!(p.bus.vpu_stop[1], VPU_STOP_F, "the break came in the middle");
+        assert_eq!(p.bus.vpu_stop[1], VPU_STOP_F, "the break came in the middle: threaded={threaded} jit={jit} kick_pair={pairs}");
         assert!(!p.bus.vu1.running());
         p.bus.gs.regs[FOGCOL as usize] == 0x123
     };
@@ -2543,6 +2708,9 @@ fn cop2_system_registers_and_transfers() {
     assert!(b.bc2());
     b.ctc2(COP2_FBRST, FB_RS);
     assert!(!b.vu0.running());
+    b.ctc2(COP2_FBRST, FB_DE << 8 | FB_TE);
+    b.ctc2(COP2_FBRST, u32::MAX);
+    assert_eq!(b.cfc2(COP2_FBRST), 0);
 }
 
 #[test]
@@ -2562,6 +2730,28 @@ fn vu1_xgkick_draws_through_path1() {
     p.run_cycles(2000);
     assert!(!p.bus.vu1.running());
     assert_eq!(p.bus.gs.regs[FOGCOL as usize], 0x123);
+}
+
+#[test]
+fn path1_captures_the_store_after_xgkick() {
+    for jit in [false, true] {
+        let mut p = Ps2::new();
+        p.set_recompilers(jit);
+        let vu = &mut p.bus.vu1;
+        let sq = 1 << 25 | 15 << 21 | 2 << 11 | 1; // SQ vf02, 1(vi00)
+        let prog = [(NOPU, 0x8000_06FCu32), (NOPU | E_BIT, sq), (NOPU, NOPL)];
+        for (pair, (upper, lower)) in vu.micro.chunks_exact_mut(8).zip(prog) {
+            pair[..4].copy_from_slice(&lower.to_le_bytes());
+            pair[4..].copy_from_slice(&upper.to_le_bytes());
+        }
+        let packet = ad_packet(FOGCOL, 0x123);
+        put_qw(&mut vu.data, 0, packet[0]);
+        vu.vf[2] = packet[1];
+        p.ee.jump(0x8000_0000 | PROG);
+        p.bus.ctc2(COP2_CMSAR1, 0);
+        p.run_cycles(2000);
+        assert_eq!(p.bus.gs.regs[FOGCOL as usize], 0x123, "jit={jit}");
+    }
 }
 
 #[test]
@@ -2653,6 +2843,46 @@ fn noninterlocked_transfers_follow_older_vu0_stores() {
         assert_eq!(vu.vf[1][0], 99);
         for q in [8, 9] {
             assert_eq!(vu.data[q * 16..q * 16 + 4], 42u32.to_le_bytes());
+        }
+    }
+}
+
+/// VCALLMS starts the program at the EE's own cycle, wherever in a service
+/// interval that is, and the interval goes on: Jak and Daxter starts 22,000
+/// programs in a field, each of which used to call on every device.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_vu0_program_begins_with_its_vcallms() {
+    let run = |compiled: bool, lead: u32| {
+        let mut p = Ps2::new();
+        p.set_recompilers(compiled);
+        for (i, pair) in p.bus.vu0.micro.chunks_exact_mut(8).take(62).enumerate() {
+            // IADDIU vi1,vi1,1: the program counts its own cycles.
+            pair[..4].copy_from_slice(&if i < 60 { 0x1001_0801u32 } else { NOPL }.to_le_bytes());
+            pair[4..].copy_from_slice(&if i == 60 { NOPU | E_BIT } else { NOPU }.to_le_bytes());
+        }
+        let addiu = 0x2529_0001; // $9 += 1
+        let mut code = vec![addiu; lead as usize];
+        code.push(0x4A00_0038); // VCALLMS 0
+        code.extend([addiu; 9]);
+        code.push(0x4842_0800); // CFC2 $2,vi1
+        code.extend([addiu; 200]);
+        for (i, w) in code.iter().enumerate() { p.bus.write32(PROG + 4 * i as u32, *w); }
+        p.ee.cop0[aruanps2_ee::reg::STATUS] = crate::kernel::STATUS_GAME;
+        p.ee.jump(0x8000_0000 | PROG);
+        // Up to and with the VCALLMS: the next interval clears the mark.
+        p.run_cycles(lead as u64 + 1);
+        assert!(p.bus.vu0.running());
+        assert!(!p.bus.kick, "the program's start ended the interval");
+        p.run_cycles(104);
+        assert!(!p.bus.vu0.running());
+        p.ee.gpr[2] as u32
+    };
+    let want = run(false, 0);
+    assert!((7..=10).contains(&want), "counted {want}");
+    for lead in [0, 1, 40, 400] {
+        for compiled in [false, true] {
+            assert_eq!(run(compiled, lead), want, "after {lead} instructions, compiled: {compiled}");
         }
     }
 }
@@ -2775,6 +3005,7 @@ fn vif1_blocked_payload_wakes_when_vector_finishes() {
 fn vif1_dma_loads_and_runs_a_vu1_program() {
     let mut p = Ps2::new();
     let words = [
+        vcode(CMD_STCYCL, 0, 0x0101),
         vcode(CMD_MPG, 2, 0),
         NOPL,
         NOPU | E_BIT,
@@ -2788,7 +3019,6 @@ fn vif1_dma_loads_and_runs_a_vu1_program() {
         vcode(CMD_MSCAL, 0, 0),
         vcode(CMD_FLUSHE, 0, 0),
         vcode(CMD_MARK, 0, 0xBEEF),
-        0,
         0,
         0,
     ];
@@ -3016,15 +3246,15 @@ fn savestate_round_trip_continues_frame_for_frame() {
 #[test]
 fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     let mut p = Ps2::new();
-    let legacy = p.save_state();
-    assert_eq!(&legacy[8..12], &6u32.to_le_bytes());
+    let baseline = p.save_state();
+    assert_eq!(&baseline[8..12], &7u32.to_le_bytes());
     let line = 0x9000;
     let b = &mut p.bus;
     b.dcache.cache_op(0x18, line, &mut b.ram);
     b.ram.write_span(line as usize, 16).fill(0x11);
     assert!(b.dcache.sif0(line, &[0x22; 16], &b.ram));
     let state = p.save_state();
-    assert_eq!(&state[8..12], &6u32.to_le_bytes());
+    assert_eq!(&state[8..12], &7u32.to_le_bytes());
     let mut restored = Ps2::new();
     assert!(restored.load_state(&state[..state.len() - 1]).is_err());
     restored.load_state(&state).unwrap();
@@ -3032,9 +3262,12 @@ fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     assert_eq!(b.ram[line as usize], 0x11);
     b.dcache.cache_op(0x1a, line, &mut b.ram);
     assert_eq!(b.ram[line as usize], 0x22);
+    let mut legacy = baseline.clone();
+    legacy[8..12].copy_from_slice(&6u32.to_le_bytes());
+    legacy.pop(); // Version 6 ends before the BIOS quantum flag.
     restored.load_state(&legacy).unwrap();
     assert_eq!(restored.bus.dcache.len(), 0);
-    assert!(legacy == restored.save_state());
+    assert!(baseline == restored.save_state());
 }
 
 #[test]
@@ -3080,7 +3313,7 @@ fn hle_hook_sees_every_instruction_and_is_saved() {
     #[derive(Clone)]
     struct Count(u64);
     impl crate::hle::EeHle for Count {
-        fn ee_step(&mut self, cpu: &mut aruanps2_ee::EeRegs, _: &mut Bus) -> bool {
+        fn ee_step(&mut self, cpu: &mut aruanps2_ee::EeRegs, _: &mut Bus, _: &mut [u8]) -> bool {
             self.0 += 1;
             if cpu.pc == 0x8000_0000 | PROG {
                 cpu.gpr[S0 as usize] = 99;
@@ -3221,6 +3454,7 @@ fn gpu_renderer_seam_receives_the_gs_work() {
                 w: 4,
                 h: 2,
                 k: 2,
+                tag: 0,
             })
         }
     }
@@ -3448,19 +3682,24 @@ fn lazy_presentation_shows_finished_pictures_without_waiting() {
         return;
     };
     g.set_lazy_present(true);
-    for _ in 0..3 {
+    for tag in 1..=3 {
         sw.run_frame();
+        g.set_present_opts(PresentOpts { tag, ..g.present_opts() });
         g.run_frame();
     }
     // The pictures finish on the GPU's time; collect without waiting.
     let t = std::time::Instant::now();
+    let mut tags = vec![0];
     loop {
         g.refresh_picture();
-        if g.framebuffer().1 == 1280 || t.elapsed().as_secs() > 10 {
+        let tag = g.picture_tag().unwrap_or(0);
+        if tag != *tags.last().unwrap() { tags.push(tag); }
+        if tag == 3 || t.elapsed().as_secs() > 10 {
             break;
         }
         std::thread::yield_now();
     }
+    assert!(tags.is_sorted() && tags.last() == Some(&3), "each picture brings the number of its field: {tags:?}");
     assert_2x_of(g.framebuffer(), sw.framebuffer());
     let (arc, w, h) = g.framebuffer_shared().unwrap();
     assert_eq!((w, h), (1280, 896));
@@ -3468,6 +3707,35 @@ fn lazy_presentation_shows_finished_pictures_without_waiting() {
     assert!(g.save_state() == sw.save_state(), "emulation is the same");
     let prof = g.take_profile();
     assert_eq!(prof.frames, 3);
+}
+
+/// A front end that asks in order gets the picture of every field, also when
+/// it looks rarely, unless it stays away for longer than the queue holds.
+#[test]
+fn pictures_are_handed_over_in_order() {
+    for pipe in [false, true] {
+        let Some([_, _, mut g]) = three_renderers(false) else { return };
+        g.set_recompilers(true);
+        g.set_lazy_present(true);
+        g.set_vu1_pipe(pipe);
+        g.run_frame();
+        assert!(!pipe || g.bus.piped());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        while g.next_picture() {}
+        for tag in 1..=3 {
+            g.set_present_opts(PresentOpts { tag, ..g.present_opts() });
+            g.run_frame();
+        }
+        let start = std::time::Instant::now();
+        let mut tags = Vec::new();
+        while tags.last() != Some(&3) && start.elapsed().as_secs() < 10 {
+            // Both of the last pictures are done by now.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            while g.next_picture() { tags.push(g.picture_tag().unwrap()); }
+        }
+        assert!(tags == [1, 2, 3], "pipe {pipe}: {tags:?}");
+        assert!(!g.next_picture());
+    }
 }
 
 /// GIF packet (A+D): `regs` then `image` quadwords in IMAGE mode.
@@ -4018,7 +4286,7 @@ fn vu1_returns_to_its_thread_some_time_after_a_race() {
     ]);
     let turn = |p: &mut Ps2, cycles: u64| {
         p.bus.vu1.data[0x400..0x410].fill(0);
-        let mut words = vec![vcode(CMD_MSCAL, 0, 0)];
+        let mut words = vec![vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_MSCAL, 0, 0)];
         words.extend(std::iter::repeat_n(0, 64));
         send_vif1(p, words);
         p.run_cycles(8192);
@@ -4129,4 +4397,281 @@ fn the_iop_lags_only_while_nothing_waits_for_it() {
     p.bus.sif.fifo1.clear();
     assert!(!p.iop_due(now + 8));
     assert!(p.iop_due(now + 100_000));
+}
+
+/// Draws nothing, but keeps what it is told, now and then after a while.
+#[cfg(target_arch = "x86_64")]
+struct Patient {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<gs::GsEvent>>>,
+    naps: Option<u32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Renderer for Patient {
+    fn name(&self) -> &str { "patient" }
+    fn is_gpu(&self) -> bool { true }
+    fn owns_memory(&self) -> bool { true }
+    fn queues(&self) -> bool { true }
+    fn submit(&mut self, events: &[gs::GsEvent]) { self.seen.lock().unwrap().extend_from_slice(events); }
+    fn queue_batch(&mut self, events: &mut Vec<gs::GsEvent>) -> bool {
+        if let Some(n) = &mut self.naps {
+            *n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if *n >> 30 == 0 { std::thread::sleep(std::time::Duration::from_micros((*n >> 16 & 2047) as u64)); }
+        }
+        self.submit(events);
+        events.clear();
+        true
+    }
+    fn queue_field(&mut self, gs: &mut Gs, _: &PresentOpts) -> bool {
+        gs.events.as_mut().is_some_and(|e| self.queue_batch(e))
+    }
+}
+
+/// A list for VIF1 with all it may hold: packets for both halves of the double
+/// buffer and programs that kick them, new programs, PATH2 packets, masked
+/// data, marks and interrupts. `racy`: also data for the half a program has.
+#[cfg(target_arch = "x86_64")]
+fn vif1_list(seed: u32, racy: bool) -> Vec<u32> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut r = move |n: u32| {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s % n
+    };
+    let mut w = vec![vcode(CMD_STCYCL, 0, 0x0101), vcode(CMD_BASE, 0, 16), vcode(CMD_OFFSET, 0, 512)];
+    // A point in a colour of its own.
+    let mut n = 0u32;
+    let mut point = |w: &mut Vec<u32>, loops: u32| {
+        n += 1;
+        let n = n;
+        w.extend(gif_tag(loops, true, 0, 1, 0xE));
+        w.extend([0, 0, gs::PRIM as u32, 0]);
+        w.extend([n, 0x3F80_0000, gs::RGBAQ as u32, 0]);
+        w.extend([(n & 0xFFFF) << 16 | n & 0xFFFF, n, gs::XYZ2 as u32, 0]);
+        n
+    };
+    for _ in 0..150 {
+        match r(20) {
+            0 => w.push(1 << 31 | vcode(CMD_NOP, 0, 0)),
+            1 => w.push(r(2) << 31 | vcode(CMD_MARK, 0, r(0xFFFF))),
+            2 => w.push([vcode(CMD_FLUSHE, 0, 0), vcode(CMD_FLUSH, 0, 0), vcode(CMD_FLUSHA, 0, 0)][r(3) as usize]),
+            3 => {
+                // How long the first program counts.
+                while w.len() % 2 != 1 { w.push(0); }
+                w.push(vcode(CMD_MPG, 1, 1));
+                w.extend([0x08 << 25 | 3 << 16 | (1 + r(300)), NOPU]);
+            }
+            4 | 5 => {
+                w.push(vcode(CMD_FLUSH, 0, 0));
+                while w.len() % 4 != 3 { w.push(0); }
+                w.push(vcode(CMD_DIRECT, 0, 4));
+                point(&mut w, 3);
+            }
+            6 => w.extend(std::iter::repeat_n(0, r(600) as usize)),
+            7 => {
+                w.push(vcode(CMD_STROW, 0, 0));
+                w.extend([r(99), r(99), r(99), r(99)]);
+                w.extend([vcode(CMD_STMASK, 0, 0), r(0xFFFF) << 8, vcode(CMD_STMOD, 0, r(3)), vcode(0x7C, 2, 1000)]);
+                w.extend((0..8).map(|_| r(999)));
+                w.push(vcode(CMD_STMOD, 0, 0));
+            }
+            8 => w.push(vcode(CMD_ITOP, 0, r(1024))),
+            9 if racy => {
+                w.push(vcode(0x6C, 1, [18, 530][r(2) as usize]));
+                w.extend([r(0xFF_FFFF), 0x3F80_0000, gs::RGBAQ as u32, 0]);
+            }
+            k => {
+                w.push(vcode(0x6C, 4, 1 << 15));
+                point(&mut w, 3);
+                w.push(vcode(if k < 13 { CMD_MSCALF } else { CMD_MSCAL }, 0, 0));
+                if k < 16 {
+                    // The second program follows the first one.
+                    w.push(vcode(0x6C, 6, 1 << 15));
+                    let n = point(&mut w, 5);
+                    w.extend([0; 4]);
+                    w.extend([n, 0, gs::XYZ2 as u32, 0]);
+                    w.push(vcode(CMD_MSCNT, 0, 0));
+                }
+            }
+        }
+    }
+    w.push(vcode(CMD_FLUSH, 0, 0));
+    w
+}
+
+/// Runs a list with VU1 at the machine or beside it; the EE only ends the
+/// stops at interrupts.
+#[cfg(target_arch = "x86_64")]
+fn run_vif1_list(words: &[u32], piped: bool, naps: Option<u32>) -> (Vec<gs::GsEvent>, Ps2) {
+    run_lists(words, &[], piped, naps)
+}
+
+/// The same with data for PATH3, which starts with its mask closed.
+#[cfg(target_arch = "x86_64")]
+fn run_lists(words: &[u32], path3: &[[u32; 4]], piped: bool, naps: Option<u32>) -> (Vec<gs::GsEvent>, Ps2) {
+    let seen = std::sync::Arc::<std::sync::Mutex<Vec<gs::GsEvent>>>::default();
+    let mut p = Ps2::new();
+    p.set_recompilers(true);
+    p.bus.ram[0x10_0000..0x10_0004].copy_from_slice(&0x1000_FFFFu32.to_le_bytes());
+    p.ee.pc = 0x8010_0000;
+    // Counts, and kicks the packet at TOP. The second one repeats its colour
+    // for one more point.
+    load_vu1(&mut p, &[
+        (NOPU, 0x8000_06BC | 1 << 16),
+        (NOPU, 0x08 << 25 | 3 << 16 | 40),
+        (NOPU, 0x09 << 25 | 3 << 16 | 3 << 11 | 1),
+        (NOPU, NOPL),
+        (NOPU, 0x29 << 25 | 3 << 11 | 0x7FD),
+        (NOPU, NOPL),
+        (NOPU | E_BIT, 0x8000_06FC | 1 << 11),
+        (NOPU, NOPL),
+        (NOPU, 0x8000_06BC | 1 << 16),
+        (NOPU, 15 << 21 | 1 << 16 | 1 << 11 | 2),
+        (NOPU, NOPL),
+        (NOPU, 1 << 25 | 15 << 21 | 1 << 16 | 1 << 11 | 4),
+        (NOPU | E_BIT, 0x8000_06FC | 1 << 11),
+        (NOPU, NOPL),
+    ]);
+    p.set_renderer_gpu(true);
+    p.install_renderer(Box::new(Patient { seen: seen.clone(), naps }));
+    p.set_lazy_present(true);
+    p.set_vu1_pipe(piped);
+    for _ in 0..3 { p.run_frame(); }
+    assert_eq!(p.bus.piped(), piped);
+    // In pieces of a chain, some of them elsewhere.
+    let mut at = 0x20_0000;
+    let mut quads: Vec<[u32; 4]> = words.chunks(4).map(|q| std::array::from_fn(|i| q.get(i).copied().unwrap_or(0))).collect();
+    let mut far = 0x40_0000;
+    p.bus.dmac.write(D_CTRL, CTRL_DMAE);
+    p.bus.dmac.write(CH_BASE[CH_VIF1] + TADR, at);
+    while !quads.is_empty() {
+        let n = quads.len().min(1 + (quads.len() * 7) % 90);
+        let rest = quads.split_off(n);
+        let last = rest.is_empty();
+        let (id, to) = if last { (TAG_END, at + 16) } else if n % 3 == 0 { (TAG_REF, far) } else { (TAG_CNT, at + 16) };
+        put_qw(&mut p.bus.ram, at, tag(id, n as u32, to, false, [0; 2]));
+        for (i, q) in quads.iter().enumerate() { put_qw(&mut p.bus.ram, to + 16 * i as u32, *q); }
+        if to == far { far += 16 * n as u32; at += 16; } else { at += 16 * (n as u32 + 1); }
+        quads = rest;
+    }
+    if !path3.is_empty() {
+        p.bus.write128(0x1000_5000, vcode(CMD_MSKPATH3, 0, 0x8000) as u128);
+        p.run_cycles(1000);
+        assert!(p.bus.gif.vif_mask);
+        for (i, q) in path3.iter().enumerate() { put_qw(&mut p.bus.ram, 0x60_0000 + 16 * i as u32, *q); }
+        p.bus.dmac.write(CH_BASE[CH_GIF] + MADR, 0x60_0000);
+        p.bus.dmac.write(CH_BASE[CH_GIF] + QWC, path3.len() as u32);
+        start(&mut p.bus, CH_GIF, CHCR_DIR);
+        p.run_cycles(1000);
+    }
+    start(&mut p.bus, CH_VIF1, MOD_CHAIN << 2 | CHCR_DIR);
+    let mut turns = 0;
+    while p.bus.dmac.ch[CH_VIF1].running() || !p.bus.vif1.idle() {
+        p.run_cycles(3000);
+        if p.bus.vif1.stalled() { p.bus.write32(0x1000_3C10, FBRST_STC); }
+        turns += 1;
+        assert!(turns < 20_000, "VIF1 does not go on");
+    }
+    for _ in 0..4 { p.run_frame(); }
+    assert_eq!(p.bus.piped(), piped);
+    p.set_vu1_pipe(false);
+    p.run_frame();
+    let events = gs::run::expand(&seen.lock().unwrap());
+    (events, p)
+}
+
+/// VU1 beside the machine draws the same in the same order as VU1 at the
+/// machine, and leaves its memory and VIF1 the same.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_beside_the_machine_does_the_same_work() {
+    for seed in 0..40 {
+        let words = vif1_list(seed, false);
+        let ((plain, a), (piped, b)) = (run_vif1_list(&words, false, None), run_vif1_list(&words, true, Some(seed)));
+        assert!(plain.len() > 40, "seed {seed}: {}", plain.len());
+        let text = |e: &[gs::GsEvent]| e.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>();
+        let (x, y) = (text(&plain), text(&piped));
+        if let Some(i) = (0..x.len().max(y.len())).find(|&i| x.get(i) != y.get(i)) {
+            panic!("seed {seed}: event {i} of {} / {}: {:?} / {:?}", x.len(), y.len(), x.get(i), y.get(i));
+        }
+        assert!(a.bus.vu1.data[..] == b.bus.vu1.data[..] && a.bus.vu1.micro[..] == b.bus.vu1.micro[..], "seed {seed}: memory");
+        let state = |p: &Ps2| { let v = &p.bus.vif1; (v.r, v.c, v.mask, v.mode, v.mark, v.num, v.itops, v.base, v.ofst, v.tops, v.top) };
+        assert_eq!(state(&a), state(&b), "seed {seed}");
+    }
+}
+
+/// A list opens PATH3's mask for some twenty bus cycles at a time: each time
+/// one texture gets through, however long the program ran before it and
+/// however large the texture is. Its packet begins with idle writes that last
+/// longer than the opening (Shinobido).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn an_opening_of_path3s_mask_lets_one_packet_through() {
+    let (mut words, mut path3) = (Vec::new(), Vec::new());
+    for k in 0..60u32 {
+        // The program before it counts for up to 2700 cycles.
+        while words.len() % 2 != 1 { words.push(0); }
+        words.push(vcode(CMD_MPG, 1, 1));
+        words.extend([0x08 << 25 | 3 << 16 | (1 + k * 397 % 900), NOPU]);
+        words.push(vcode(0x6C, 4, 1 << 15));
+        words.extend(gif_tag(3, true, 0, 1, 0xE));
+        words.extend([0, 0, gs::PRIM as u32, 0]);
+        words.extend([k, 0x3F80_0000, gs::RGBAQ as u32, 0]);
+        words.extend([k << 16 | k, k, gs::XYZ2 as u32, 0]);
+        words.extend([vcode(CMD_MSCALF, 0, 0), vcode(CMD_FLUSH, 0, 0), vcode(CMD_FLUSHA, 0, 0)]);
+        words.push(vcode(CMD_MSKPATH3, 0, 0));
+        words.extend(vec![0; 84]);
+        words.extend([vcode(CMD_MSKPATH3, 0, 0x8000), vcode(CMD_FLUSHA, 0, 0)]);
+
+        let rows = [2, 8, 32, 64][k as usize % 4];
+        path3.push(gif_tag(64, false, 0, 1, 0xE));
+        path3.extend([[0, 0, 0x7F, 0]; 64]);
+        path3.push(gif_tag(3, false, 0, 1, 0xE));
+        path3.push([0, 0x1_0000 | 0x1000 + k * 64, gs::BITBLTBUF as u32, 0]);
+        path3.push([32, rows, gs::TRXREG as u32, 0]);
+        path3.push([0, 0, gs::TRXDIR as u32, 0]);
+        path3.push(gif_tag(8 * rows, true, 2, 0, 0));
+        path3.extend(vec![[k; 4]; 8 * rows as usize]);
+    }
+    words.push(vcode(CMD_FLUSH, 0, 0));
+    // The numbers of the points and, from 100 on, of the textures.
+    let order = |piped| {
+        let (events, _) = run_lists(&words, &path3, piped, None);
+        events.iter().filter_map(|e| match e {
+            gs::GsEvent::Prim(p) => Some(p.v[0].z),
+            gs::GsEvent::Transfer { bitbltbuf, .. } => Some(100 + ((bitbltbuf >> 32) as u32 & 0x3FFF) / 64 - 64),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let right: Vec<u32> = (0..60).flat_map(|k| [k, 100 + k]).collect();
+    assert_eq!(order(false), right, "VU1 at the machine");
+    assert_eq!(order(true), right, "VU1 beside the machine");
+}
+
+/// A frontend lowers the resolution when the GPU is waited for: not when it is
+/// VU1.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn waiting_for_vu1_is_not_waiting_for_the_gpu() {
+    let (_, mut p) = run_vif1_list(&vif1_list(3, false), true, Some(5));
+    let profile = p.take_profile();
+    assert!(profile.vu1 > 0 && profile.gpu_wait == 0, "{} {}", profile.vu1, profile.gpu_wait);
+}
+
+/// How fast the threads are makes no difference, not even for programs that
+/// race VIF1's data.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn vu1_beside_the_machine_ends_the_same_at_any_speed() {
+    for seed in 0..25 {
+        let words = vif1_list(seed + 1000, true);
+        let (events, mut first) = run_vif1_list(&words, true, None);
+        let first = first.save_state();
+        for naps in [1, 77] {
+            let (again, mut p) = run_vif1_list(&words, true, Some(naps * 0x1234_5677));
+            assert!(events == again, "seed {seed}: events");
+            assert!(first == p.save_state(), "seed {seed}: state");
+        }
+    }
 }

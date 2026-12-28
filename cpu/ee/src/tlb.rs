@@ -5,7 +5,8 @@
 //! bits 31:12 = physical page (or the scratchpad offset of the page),
 //! [`P_R`] = mapped and valid, [`P_W`] = writable (D bit), [`P_S`] =
 //! scratchpad, [`P_INV`] = an entry matched but its V bit is clear (TLB
-//! invalid, not refill). An entry of 0 means "no TLB entry matched"
+//! invalid, not refill), [`P_U`] = loads and stores go past the data cache
+//! (C field: uncached or uncached accelerated). An entry of 0 means "no TLB entry matched"
 //! (refill). The table covers the whole 4 GiB; kseg0 / kseg1 are filled
 //! once and never change, kuseg / kseg2 / kseg3 are rebuilt from the TLB
 //! when it is written and when the current ASID (EntryHi) changes. ERL = 1
@@ -20,6 +21,8 @@ pub(crate) const P_R: u32 = 1;
 pub(crate) const P_W: u32 = 2;
 pub(crate) const P_S: u32 = 4;
 pub(crate) const P_INV: u32 = 8;
+/// Set in [`crate::Ee::native_mapping`] for pages the data cache does not see.
+pub const P_U: u32 = 16;
 
 /// Writable PageMask bits (MASK, 24:13).
 pub const PAGEMASK_BITS: u32 = 0x01FF_E000;
@@ -76,7 +79,8 @@ impl Ee {
     /// kseg0 / kseg1: direct, cached / uncached, always writable.
     pub(crate) fn init_fixed_pages(&mut self) {
         for p in 0x80000u32..0xC0000 {
-            self.pages[p as usize] = ((p & 0x1FFFF) << 12) | P_R | P_W;
+            let past = if p >= 0xA0000 { P_U } else { 0 };
+            self.pages[p as usize] = ((p & 0x1FFFF) << 12) | P_R | P_W | past;
         }
     }
 
@@ -139,7 +143,7 @@ impl Ee {
             // follows): with ERL = 1 kuseg is unmapped and uncached,
             // physical = virtual.
             for p in 0..0x80000u32 {
-                self.pages[p as usize] = (p << 12) | P_R | P_W;
+                self.pages[p as usize] = (p << 12) | P_R | P_W | P_U;
                 self.mapped.push(p);
             }
         }
@@ -206,7 +210,10 @@ impl Ee {
                             | P_S
                             | if dirty { P_W } else { 0 }
                     } else {
-                        (pa0.wrapping_add(k << 12) & !0xFFF) | P_R | if dirty { P_W } else { 0 }
+                        (pa0.wrapping_add(k << 12) & !0xFFF)
+                            | P_R
+                            | if dirty { P_W } else { 0 }
+                            | if matches!(lo >> 3 & 7, 2 | 7) { P_U } else { 0 }
                     };
                     if self.pages[page as usize] == 0 {
                         self.mapped.push(page);

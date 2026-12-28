@@ -271,10 +271,12 @@ impl IopKernel {
 
     /// SIF0 words for data blocks (EE addresses) and an optional packet
     /// that ends the chain with an interrupt. Unaligned edges of a block go
-    /// to the EE kernel's fix-up mailbox.
+    /// to the EE kernel's fix-up mailbox, as do `edges` (each within one
+    /// quadword).
     pub(crate) fn encode(
         &self,
         blocks: Vec<(u32, Vec<u8>)>,
+        edges: Vec<(u32, Vec<u8>)>,
         packet: Option<(u32, Vec<u8>)>,
         irq_last: bool,
     ) -> Vec<u32> {
@@ -289,7 +291,7 @@ impl IopKernel {
                     .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
             );
         };
-        let mut patches: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut patches = edges;
         let n = blocks.len();
         for (k, (va, data)) in blocks.into_iter().enumerate() {
             if data.is_empty() {
@@ -354,10 +356,47 @@ impl IopKernel {
         packet: Option<(u32, Vec<u8>)>,
         irq_last: bool,
     ) -> u64 {
-        let w = self.encode(blocks, packet, irq_last);
+        let w = self.encode(blocks, Vec::new(), packet, irq_last);
         self.k.tx_total += w.len() as u64;
         self.k.tx.extend(w);
         self.k.tx_total
+    }
+
+    /// Sends the EE a part of what a read service delivers to the buffer
+    /// `[from, to)`, now. A buffer that does not begin and end on a cache
+    /// line shares its first and last one with other data, and the EE may
+    /// store there while the read runs: DMA data under such a dirty line is
+    /// lost. The console's services send the bytes of those lines apart and
+    /// the EE's library copies them in; here the fix-up mailbox does
+    /// (Shinobido's heap writes the size of the free block before the
+    /// buffer, and the file came without its first 48 bytes).
+    pub(crate) fn emit_read(&mut self, blocks: Vec<(u32, Vec<u8>)>, from: u32, to: u32) {
+        const LINE: u32 = 64;
+        let head = if from % LINE != 0 { from.next_multiple_of(LINE).min(to) } else { from };
+        let tail = if to % LINE != 0 { (to & !(LINE - 1)).max(head) } else { to };
+        let mut edges = Vec::new();
+        let mut whole = Vec::new();
+        for (at, data) in blocks {
+            let end = at + data.len() as u32;
+            // Another buffer, or the scratchpad (no cache in between).
+            if at < from || end > to || crate::kernel::dma_addr(at) & 0x8000_0000 != 0 {
+                whole.push((at, data));
+                continue;
+            }
+            let part = |a: u32, b: u32| data[(a - at) as usize..(b - at) as usize].to_vec();
+            let (lo, hi) = (head.clamp(at, end), tail.clamp(at, end));
+            for (mut a, b) in [(at, lo), (hi, end)] {
+                while a < b {
+                    let next = ((a & !15) + 16).min(b);
+                    edges.push((crate::kernel::dma_addr(a), part(a, next)));
+                    a = next;
+                }
+            }
+            if lo < hi { whole.push((lo, part(lo, hi))); }
+        }
+        let w = self.encode(whole, edges, None, false);
+        self.k.tx_total += w.len() as u64;
+        self.k.tx.extend(w);
     }
 
     /// Queues a built-in service's answer [`RPC_LATENCY`] from now.
@@ -366,7 +405,7 @@ impl IopKernel {
         blocks: Vec<(u32, Vec<u8>)>,
         packet: Option<(u32, Vec<u8>)>,
     ) {
-        let w = self.encode(blocks, packet, false);
+        let w = self.encode(blocks, Vec::new(), packet, false);
         let due = self.now() + RPC_LATENCY;
         self.add_event(due, EV_TX, 0, w);
     }
@@ -1185,9 +1224,13 @@ impl IopKernel {
                     blocks.push((buff, self.rbytes(send, ssize as usize)));
                 }
                 let server = self.r32(a0 + 36);
+                // The wire flag requests RPC_END, independently of the
+                // local NOWAIT option. Our clients track completion through
+                // client_end, even for an empty result or a polled call.
+                let request_end = 1;
                 let (dest, mut p) = self.packet(
                     SIF_CMD_RPC_CALL,
-                    &[0, 0, id, a0, a1, ssize, recv, rsize, a2, server],
+                    &[0, 0, id, a0, a1, ssize, recv, rsize, request_end, server],
                 );
                 // The header names the data sent with the packet.
                 let w0 = (p.len() as u32) | ssize << 8;

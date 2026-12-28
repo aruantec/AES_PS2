@@ -7,9 +7,10 @@
 //! call that waits for the GPU adds its time to `waited`, so the machine
 //! can report it as `gpu_wait` instead of GS work.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::{GpuWaitBreakdown, RenderedPicture, Renderer};
+use super::{GpuWaitBreakdown, RenderedPicture, Renderer, UNSEEN};
 use crate::gs::gpu::{Crtc, GsGpu, Picture, PresentOpts};
 use crate::gs::{Gs, GsEvent};
 
@@ -49,6 +50,7 @@ fn shown(p: Picture) -> RenderedPicture {
         w: p.w,
         h: p.h,
         k: p.k,
+        tag: p.tag,
     }
 }
 
@@ -121,6 +123,11 @@ impl Renderer for GpuRenderer {
     fn sync_to(&mut self, gs: &mut Gs) {
         timed!(crate::observe::Activity::Readback);
         self.wait(|w| &mut w.readback_mixed_ns, |g| g.sync_to(gs));
+    }
+
+    fn sync_transfer(&mut self, gs: &mut Gs) {
+        timed!(crate::observe::Activity::Readback);
+        self.wait(|w| &mut w.readback_mixed_ns, |g| g.sync_transfer(gs));
     }
 
     fn set_smooth_textures(&mut self, enabled: bool) {
@@ -242,7 +249,8 @@ struct Parallel {
     free: Vec<Vec<GsEvent>>,
     /// Pictures on their way.
     presenting: usize,
-    picture: Option<RenderedPicture>,
+    /// The finished ones, oldest first.
+    pictures: VecDeque<RenderedPicture>,
     error: Option<String>,
     waited: u64,
     waits: GpuWaitBreakdown,
@@ -311,7 +319,7 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
         scale: gpu.g.scale(), name: gpu.name().to_owned(), tx, rx,
         measure_waits: gpu.g.measure_waits,
         waits: GpuWaitBreakdown::default(),
-        waited: 0, picture: None, local: Some(Box::new(gpu)),
+        waited: 0, pictures: VecDeque::new(), local: Some(Box::new(gpu)),
         free: (0..BUFFERS).map(|_| Vec::new()).collect(), presenting: 0, error: None,
     })
 }
@@ -337,7 +345,8 @@ impl Parallel {
             Reply::Complete(batch, pic, error, poll_ns) => {
                 self.waits.scanout_worker_poll_ns += poll_ns;
                 if batch.display.is_some() {
-                    self.picture = pic;
+                    if self.pictures.len() == UNSEEN { self.pictures.pop_front(); }
+                    self.pictures.extend(pic);
                     self.presenting -= 1;
                 }
                 self.free.push(batch.events);
@@ -403,9 +412,10 @@ impl Renderer for Parallel {
     fn owns_memory(&self) -> bool { true }
     fn submit(&mut self, events: &[GsEvent]) { self.renderer().submit(events); }
     fn sync_to(&mut self, gs: &mut Gs) { self.renderer().sync_to(gs); }
+    fn sync_transfer(&mut self, gs: &mut Gs) { self.renderer().sync_transfer(gs); }
     fn upload_all(&mut self, gs: &Gs) {
         self.renderer().upload_all(gs);
-        self.picture = None;
+        self.pictures.clear();
     }
     fn set_smooth_textures(&mut self, enabled: bool) {
         self.renderer().set_smooth_textures(enabled);
@@ -417,8 +427,9 @@ impl Renderer for Parallel {
     fn set_scale(&mut self, k: u32) {
         self.renderer().set_scale(k);
         self.scale = self.renderer().g.scale();
-        self.picture = None;
+        self.pictures.clear();
     }
+    fn queues(&self) -> bool { true }
     fn queue_batch(&mut self, events:&mut Vec<GsEvent>) -> bool {
         self.enqueue(events,None)
     }
@@ -432,15 +443,18 @@ impl Renderer for Parallel {
     }
     fn present(&mut self, gs: &Gs, o: &PresentOpts) -> bool {
         self.renderer();
-        self.picture = None;
+        self.pictures.clear();
         self.renderer().present(gs, o)
     }
     fn take_picture(&mut self) -> Option<RenderedPicture> {
         while self.collect(None) {}
-        self.picture.take().or_else(|| self.local.as_mut()?.take_picture())
+        self.pictures.pop_front().or_else(|| self.local.as_mut()?.take_picture())
     }
     fn finish(&mut self) -> Option<RenderedPicture> {
-        self.renderer().finish().or(self.picture.take())
+        let last = self.renderer().finish();
+        let queued = self.pictures.pop_back();
+        self.pictures.clear();
+        last.or(queued)
     }
     fn error(&self) -> Option<String> { self.error.clone().or_else(|| self.local.as_ref()?.error()) }
     fn take_waited(&mut self) -> u64 {

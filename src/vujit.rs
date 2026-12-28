@@ -11,6 +11,7 @@ mod ahead;
 mod encode;
 mod swift;
 pub use ahead::Ahead;
+pub(crate) use ahead::Apart;
 const PAIRS: usize = 48;
 // Carry the arithmetic issue log over several native blocks. Every
 // continuation reserves a whole block before it can append any entries.
@@ -113,6 +114,14 @@ impl Cache {
         }
         let end = vu.cycle.saturating_add(cycles);
         while vu.cycle < end {
+            // A kick terminates the native block. Issue the transfer pair
+            // through the shared path, including a branch target or a
+            // second kick, and respect a budget split between the two.
+            if UNIT == 1 && vu.kick_pending() {
+                let reason = vu.run(1, host);
+                if reason != VuStop::Budget { return reason; }
+                continue;
+            }
             let pc = vu.tpc as usize;
             let Some(entry) = self.entries.get_mut(pc) else { return vu.run(end - vu.cycle, host) };
             let bytes = &vu.micro[pc*8..];
@@ -162,7 +171,10 @@ impl Cache {
                 commits: (self.links[2 * BAILS + 1] as u32).wrapping_sub(before.2),
                 rollbacks: (self.links[2 * BAILS] as u32).wrapping_sub(before.1), fallback: stop >> 31 != 0 });
             if self.links[2 * BAILS] >= BAILS_LOOK { self.recount(vu.cycle); }
-            if let Some(reason)=vu.native_exit(stop & 0x7fff_ffff) {return reason;}
+            if let Some(reason)=vu.native_exit(stop & 0x7fff_ffff) {
+                if UNIT == 1 { vu.finish_kick(host); }
+                return reason;
+            }
             if stop>>31!=0 {
                 let reason=vu.run(1,host);
                 if reason!=VuStop::Budget { return reason; }
@@ -212,6 +224,12 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
         u32::from_le_bytes(b[4..].try_into().unwrap()),
         u32::from_le_bytes(b[..4].try_into().unwrap()),
     )).collect::<Vec<_>>();
+    let is_kick = |p: &MicroPair| matches!(p.pipes().1, aruanps2_vu::decode::Lower::Xgkick { .. });
+    if unit == 1 {
+        if let Some(i) = decoded.iter().position(is_kick) {
+            decoded.truncate(i + 1);
+        }
+    }
     let modal = unit == 1 && swift::available();
     let swift = modal && swift && {
         let (count, swift) = swift::cut(&decoded);
@@ -302,6 +320,9 @@ fn compile(pool: &mut Pool, unit:u8, pc: usize, bytes: &[u8], touch: bool, swift
     let room = ((LOG_PAIRS - PAIRS) * 8) as i32;
     let current=pc as i32;
     let tpc=std::mem::offset_of!(Vu,tpc) as i32;
+    if unit == 1 && decoded.last().is_some_and(is_kick) {
+        dynasm!(a; jmp >leave);
+    }
     dynasm!(a; cmp r9,rdi; jae >leave; test r14d,0xffff0000u32 as i32; jnz >leave
         ; cmp r12,room; jbe >space);
     native::flush(&mut a);
@@ -416,6 +437,26 @@ pub(crate) struct MacroRun {
     code: Piece,
 }
 
+/// The VF registers that COP2 macro `w` reads and writes, if [`MacroRun`]
+/// knows it.
+pub(crate) fn macro_use(w: u32) -> Option<[u32; 2]> {
+    use aruanps2_vu::{Lower, Upper};
+    if !MacroRun::supported(&[w]) { return None; }
+    let pair = MacroRun::pair(w)?;
+    let (upper, lower, ..) = pair.pipes();
+    let written = match upper {
+        Upper::Arith { acc: false, fd, .. } | Upper::Opmsub { fd, .. } => 1 << fd,
+        Upper::Abs { ft, .. } | Upper::Ftoi { ft, .. } | Upper::Itof { ft, .. } => 1 << ft,
+        Upper::Arith { .. } | Upper::Opmula { .. } | Upper::Clip { .. } | Upper::Nop => 0,
+        Upper::Invalid(_) => return None,
+    } | match lower {
+        Lower::Move { ft, .. } | Lower::Mr32 { ft, .. } | Lower::Mfir { ft, .. }
+        | Lower::Rnext { ft, .. } | Lower::Rget { ft, .. } => 1 << ft,
+        _ => 0,
+    };
+    Some([pair.read_lanes().fold(0, |m, lane| m | 1 << (lane / 4)), written])
+}
+
 /// Lower word of a micro NOP.
 const LOWER_NOP: u32 = 0x8000_033c;
 /// Upper word of a micro NOP.
@@ -509,7 +550,7 @@ impl MacroRun {
         let pairs = raw.iter().map(|&w| Self::pair(w)).collect::<Option<Box<[MicroPair]>>>()?;
         let mut a = Assembler::new(0);
         let clock = std::mem::offset_of!(Vu, cycle) as i32;
-        let stack = (48 + LOG_PAIRS * 8 + 24) as i32;
+        let stack = (48 + LOG_PAIRS * 8 + 40) as i32;
         let backend = MathBackend::host();
         // RCX = machine, RDX = end clock. R14D counts issued operations.
         dynasm!(a; .arch x64; push rbx; push rsi; push rdi; push r12; push r13; push r14; sub rsp,stack
@@ -519,7 +560,8 @@ impl MacroRun {
         // Short runs, nearly all of them, leave their flag records in the
         // unit until something looks. Most also start with every operand
         // ready and time to spare: one check replaces those of each operation.
-        let late = pairs.len() <= MACRO_LATE;
+        let nops = pairs.iter().filter(|p| matches!(p.pipes(), (aruanps2_vu::Upper::Nop, aruanps2_vu::Lower::Nop, ..))).count();
+        let late = pairs.len() - nops <= MACRO_LATE;
         if late { native::open_late(&mut a, pairs.len()); }
         let mode = FpMode::for_macros(backend, &pairs);
         mode.enter(&mut a);
@@ -1138,6 +1180,7 @@ mod tests {
                 let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
                 fast.save(&mut a);
                 slow.save(&mut b);
+                assert_eq!(fast.p, slow.p, "trial {trial}: P register");
                 assert!(a.buf == b.buf, "trial {trial} budget {budget} of {len} pairs: first mismatch {:?}, clock {} vs {}, status {:03x} vs {:03x}, vi {:x?} vs {:x?}, vf {:?}, acc {:08x?} vs {:08x?}, q {:08x} vs {:08x}",
                     a.buf.iter().zip(&b.buf).position(|(x, y)| x != y), fast.cycle, slow.cycle, fast.status, slow.status, fast.vi, slow.vi,
                     (0..32).find(|&r| fast.vf[r] != slow.vf[r]).map(|r| format!("{r}: {:08x?} vs {:08x?}", fast.vf[r], slow.vf[r])),

@@ -418,12 +418,22 @@ fn fileio_request_preserves_legacy_pointers_and_separates_extended_payloads() {
     let c = c.unwrap();
     assert_eq!((c.sema, c.addr), (17, 0x7ff_da0));
     assert_eq!(data, &b"hdd0:\0"[..]);
-    // Only the measured number takes the header: the other iomanX
-    // numbers stay short (no completion, payload unchanged).
-    for fno in [17u32, 18, 22, 24, 26] {
+    // getstat (Shinobido) and every other call the same way: a caller whose
+    // call we do not know still waits for the completion.
+    for fno in [5u32, 6, 9, 12, 17, 24, 26] {
         let (c, data) = fileio_request(fno, &dev);
-        assert!(c.is_none(), "fno {fno} must not take the completion header");
-        assert_eq!(data, &dev[..]);
+        assert_eq!(c.map(|c| c.sema), Some(17), "fno {fno}");
+        assert_eq!(data, &dev[12..]);
+    }
+    // Their short forms keep the payload: a path, a descriptor and a
+    // buffer, a write with its inline bytes.
+    let mut stat = Reply::words(&[0x1ff_0400]).data;
+    stat.extend_from_slice(path);
+    let write = Reply::words(&[1, 0x30_0000, 4, 0, 0, 0, 0, 0]).data;
+    for (fno, data) in [(6, &path[..]), (12, &stat), (11, &Reply::words(&[3, 0x30_0000]).data), (3, &write)] {
+        let (c, rest) = fileio_request(fno, data);
+        assert!(c.is_none(), "fno {fno}");
+        assert_eq!(rest, data);
     }
     for n in 0..=20 {
         assert!(fileio_request(0, &open[..n]).0.is_none());

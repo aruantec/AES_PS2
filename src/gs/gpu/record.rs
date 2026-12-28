@@ -19,6 +19,9 @@
 //! CLUT snapshot slot, so the primitives before and after a load in one
 //! batch each see their own palette.
 
+use std::borrow::Borrow;
+
+use crate::gs::gif::{DESC_FOG, DESC_NOP, DESC_RGBA, DESC_STQ, DESC_UV, DESC_XYZ2, DESC_XYZF2};
 use crate::gs::prim::{DrawCtx, Prim, Vertex, vertices_needed};
 use crate::gs::regs::*;
 use crate::gs::run::{Feed, RunStart};
@@ -92,11 +95,11 @@ const BROAD_AREA: u64 = 512;
 /// Q can carry an arbitrary projection scale. With one texture level and
 /// opposite min/mag filters, compare projected texel area with the scaled
 /// triangle before choosing the game's magnification filter.
-fn projected_magnification(c: &DrawCtx, v: &[Vertex; 3], area: i64, k: u32) -> bool {
+fn projected_magnification(c: &DrawCtx, v: [&Vertex; 3], area: i64, k: u32) -> bool {
     if c.attr.fst || c.tex1.lcm || c.tex1.mxl != 0 || !c.tex1.mmag
         || c.tex1.mmin != 0 || c.tex1.k != 0 || v.iter().any(|a| a.q <= 0.0)
     { return false; }
-    let [[s,t], [s1,t1], [s2,t2]] = v.each_ref().map(|a| [a.s/a.q, a.t/a.q]);
+    let [[s,t], [s1,t1], [s2,t2]] = v.map(|a| [a.s/a.q, a.t/a.q]);
     let uv = ((s1-s)*(t2-t) - (s2-s)*(t1-t)).abs();
     let texels = 1u32 << (tex_log2(c.tex0.tw) + tex_log2(c.tex0.th));
     uv > 0.0 && uv * texels as f32 * 256.0 < area as f32 * (k*k) as f32
@@ -119,6 +122,15 @@ pub enum Kernel {
     Fork,
     /// `Draw` for batches of large primitives.
     Broad,
+    /// Pages into a sheet of the canvas, and back into the sample planes.
+    Fetch,
+    Settle,
+    /// Pages from one sheet to another.
+    Carry,
+    /// Textures into plain rows of colours.
+    Unpack,
+    /// Primitives on the canvas.
+    Mesh,
 }
 
 /// One dispatch: kernel, 16 parameter words, workgroup count.
@@ -245,8 +257,25 @@ impl Pages {
         }
         self.any = true;
     }
+    /// The pages of which one of `parts` is in the set.
+    pub(super) fn whole(&self, parts: u32) -> super::canvas::Set {
+        let mut out = super::canvas::Set::default();
+        if self.any {
+            for part in (0..3).filter(|p| parts >> p & 1 != 0) {
+                for (o, w) in out.0.iter_mut().zip(&self.w[part * 8..]) { *o |= w; }
+            }
+        }
+        out
+    }
+    /// Keeps what is also in `o`.
+    pub(super) fn within(&mut self, o: &Pages) {
+        for (a, b) in self.w.iter_mut().zip(o.w.iter()) {
+            *a &= b;
+        }
+        self.any = self.w.iter().any(|&w| w != 0);
+    }
     /// The pages, whatever part.
-    fn list(&self) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn list(&self) -> impl Iterator<Item = u32> + '_ {
         (0..8).flat_map(|i| {
             let mut m = self.w[i] | self.w[8 + i] | self.w[16 + i];
             std::iter::from_fn(move || (m != 0).then(|| { let b = m.trailing_zeros(); m &= m - 1; i as u32 * 64 + b }))
@@ -300,16 +329,23 @@ pub fn rect_pages(out: &mut Pages, bp: u32, bw: u32, psm: u32, x0: u32, y0: u32,
     }
 }
 
-/// What one primitive touches.
-struct PrimInfo {
-    /// Native pixel box (inclusive), already inside the scissor.
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    fpages: Pages,
-    zpages: Pages,
-    zkey: Option<(u32, u32)>,
+/// The native pixels a primitive with these corners may touch (both ends
+/// included), inside the scissor. One that fills an area ends before the
+/// pixel its last corner is on.
+#[inline(always)]
+fn bounds(vs: &[&Vertex], sc: &Scissor, fills: bool) -> Option<[i32; 4]> {
+    let mut lo = (i32::MAX, i32::MAX);
+    let mut hi = (i32::MIN, i32::MIN);
+    for v in vs {
+        lo = (lo.0.min(v.x), lo.1.min(v.y));
+        hi = (hi.0.max(v.x), hi.1.max(v.y));
+    }
+    let last = |v: i32| ((v + 15) >> 4) - i32::from(fills);
+    let x0 = (lo.0 >> 4).max(sc.x0 as i32).max(0);
+    let x1 = last(hi.0).min(sc.x1 as i32).min(2047);
+    let y0 = (lo.1 >> 4).max(sc.y0 as i32).max(0);
+    let y1 = last(hi.1).min(sc.y1 as i32).min(2047);
+    (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1, y1])
 }
 
 /// Batch-merge key: the frame buffer layout.
@@ -381,10 +417,50 @@ impl XferRec {
     }
 }
 
+/// Where each loop of a run has what its vertex is made of (`usize::MAX`:
+/// nowhere).
+#[derive(Clone, Copy)]
+struct Plan {
+    st: usize,
+    color: usize,
+    uv: usize,
+    fog: usize,
+    /// The vertex comes with its fog factor.
+    fogged: bool,
+}
+
+impl Plan {
+    /// For triangles, when a loop has one of each at most and the vertex last.
+    fn of(kind: u32, descs: u64, nreg: u32) -> Option<Plan> {
+        const NONE: usize = usize::MAX;
+        if !matches!(kind, PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN) { return None; }
+        let desc = |i: u32| (descs >> (4 * i)) as u32 & 15;
+        let mut at = [NONE; 16];
+        for i in 0..nreg {
+            let before = std::mem::replace(&mut at[desc(i) as usize], i as usize);
+            if before != NONE && desc(i) != DESC_NOP { return None; }
+        }
+        let last = desc(nreg - 1);
+        let other = match last {
+            DESC_XYZF2 => DESC_XYZ2,
+            DESC_XYZ2 => DESC_XYZF2,
+            _ => return None,
+        };
+        let [st, color, uv, fog] = [DESC_STQ, DESC_RGBA, DESC_UV, DESC_FOG].map(|d| at[d as usize]);
+        // The colour takes the Q of the coordinates before it.
+        let late = st != NONE && color != NONE && st > color;
+        (at[other as usize] == NONE && !late).then_some(Plan { st, color, uv, fog, fogged: last == DESC_XYZF2 })
+    }
+}
+
 /// The geometry run being unpacked (`GsEvent::RunStart` / `RunData`). Its
 /// events are always submitted together.
 struct Run {
     feed: Feed,
+    plan: Option<Plan>,
+    /// With a plan: the places of the vertex queue in order. Its vertices
+    /// have the window offset taken off.
+    at: [usize; 3],
     needed: usize,
     descs: u64,
     nreg: u32,
@@ -399,8 +475,15 @@ struct Run {
 impl Run {
     fn new(r: &RunStart) -> Run {
         let (ctx, off) = r.context();
+        let plan = Plan::of(r.feed.kind, r.descs, r.nreg);
+        let mut feed = r.feed;
+        if plan.is_some() {
+            for v in feed.vq.iter_mut().take(feed.vq_len) { shift(v, &off); }
+        }
         Run {
-            feed: r.feed,
+            feed,
+            plan,
+            at: [0, 1, 2],
             needed: vertices_needed(r.feed.kind),
             descs: r.descs,
             nreg: r.nreg,
@@ -412,6 +495,72 @@ impl Run {
     }
 }
 
+/// From the game's coordinates to those of the frame buffer.
+#[inline(always)]
+fn shift(v: &mut Vertex, off: &XyOffset) {
+    v.x -= off.ofx as i32;
+    v.y -= off.ofy as i32;
+}
+
+/// What stays the same for the primitives that follow in one context: none
+/// of them ends the batch or adds a page to it. An upload or the end of the
+/// batch makes it void.
+#[derive(Clone, Copy)]
+struct Steady {
+    /// The context, `u32::MAX` for none.
+    ctx: u32,
+    /// A triangle fan would read the picture before it.
+    fans: bool,
+    /// Where the texture of the last primitive lies
+    /// (`Recorder::texture_place`), and whether it is a native one.
+    place: u32,
+    native: bool,
+    /// Frame and depth buffer, and the cells of 64 x 32 native pixels whose
+    /// pages the batch has: 32 for each row.
+    over: Option<(FrameKey, Option<(u32, u32)>)>,
+    cells: [u32; 64],
+}
+
+impl Default for Steady {
+    fn default() -> Self {
+        Steady { ctx: u32::MAX, fans: false, place: 0, native: false, over: None, cells: [0; 64] }
+    }
+}
+
+impl Steady {
+    #[inline(always)]
+    fn columns(b: &[i32; 4]) -> u32 {
+        (u32::MAX << (b[0] >> 6 & 31)) & (u32::MAX >> (31 - (b[2] >> 6 & 31)))
+    }
+    #[inline(always)]
+    fn has(&self, b: &[i32; 4]) -> bool {
+        let columns = Self::columns(b);
+        self.cells[b[1] as usize >> 5 & 63..=b[3] as usize >> 5 & 63].iter().all(|r| r & columns == columns)
+    }
+    fn put(&mut self, b: &[i32; 4]) {
+        let columns = Self::columns(b);
+        for r in &mut self.cells[b[1] as usize >> 5..=b[3] as usize >> 5] { *r |= columns; }
+    }
+}
+
+/// Primitives of a batch that follow each other with the same context,
+/// palette and flags.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Series {
+    /// Their place in the batch.
+    pub first: u32,
+    pub count: u32,
+    /// Words 1 to 3 of their records.
+    pub head: [u32; 3],
+    /// 3 triangles, 6 sprites, 0 anything else.
+    pub shape: u32,
+    /// Around them all, the sum of their boxes, the lowest and the highest
+    /// alpha of a corner.
+    pub rect: [i32; 4],
+    pub area: u64,
+    pub alpha: [u32; 2],
+}
+
 /// Per-submit output plus the state that carries between submits.
 pub struct Recorder {
     pub triangle_pass: bool,
@@ -420,7 +569,7 @@ pub struct Recorder {
     pub(super) strips: bool,
     pub(super) cache_words: u32,
     pub(super) relaxed: bool,
-    feedback: Option<(u32, u32)>,
+    pub(super) feedback: Option<(u32, u32)>,
     pub smooth_textures: bool,
     pub prims: Vec<u32>,
     pub ctxs: Vec<u32>,
@@ -434,16 +583,29 @@ pub struct Recorder {
     last_tex_pages: Pages,
     last_load: Option<(ClutLoad, Pages)>,
     xfer: Option<XferRec>,
-    run: Option<Run>,
+    run: Option<Box<Run>>,
+    steady: Steady,
+    /// Every primitive takes the long way.
+    #[cfg(test)]
+    pub(super) wary: bool,
     // Current batch.
     pre: Vec<PreOp>,
-    batch: Vec<(u32, [i32; 4])>,
+    /// Pages the operations before the batch read and write, and those the
+    /// ones after it write.
+    pre_reads: Pages,
+    pre_writes: Pages,
+    after_writes: Pages,
+    pub(super) batch: Vec<(u32, [i32; 4])>,
+    pub(super) series: Vec<Series>,
     key: Option<FrameKey>,
-    zkey: Option<(u32, u32)>,
-    breads: Pages,
+    pub(super) zkey: Option<(u32, u32)>,
+    pub(super) breads: Pages,
     /// Frame and Z pages the batch wrote (a write set is `bf` + `bz`).
-    bf: Pages,
-    bz: Pages,
+    pub(super) bf: Pages,
+    pub(super) bz: Pages,
+    /// Pages in the textures of the hardware rasterizer.
+    pub(super) canvas: super::canvas::Canvas,
+    pub(super) alphas: super::alphas::Alphas,
     /// Pages drawn at k x since their last native write (upload, copy of
     /// native data, expand): their sample planes differ.
     hi: Pages,
@@ -506,7 +668,8 @@ fn rgba_word(v: &Vertex) -> u32 {
 // The largest difference from a vertex to any tested sample is
 // bounded by the primitive span plus two native pixels (rounded
 // bounds and the last subpixel). Each determinant has two products.
-fn narrow_edges(v: &[Vertex; 3], k: u32) -> bool {
+fn narrow_edges<V: Borrow<Vertex>>(v: &[V; 3], k: u32) -> bool {
+    let v = v.each_ref().map(|v| v.borrow());
     let span = |a:i32, b:i32, c:i32| (a.max(b).max(c) - a.min(b).min(c)) as u64 + 32;
     let dx = span(v[0].x, v[1].x, v[2].x);
     let dy = span(v[0].y, v[1].y, v[2].y);
@@ -542,9 +705,9 @@ fn top_left(a: &Vertex, b: &Vertex) -> bool {
 // inputs its rounded magnitude cannot leave the vertex range. The GS
 // reciprocal log is monotone there, so just test the two endpoints.
 // Without mipmaps only the sign of LOD determines the filter.
-fn uniform_lod(t: &Tex1, v: &[Vertex; 3]) -> Option<i32> {
+fn uniform_lod<V: Borrow<Vertex>>(t: &Tex1, v: &[V; 3]) -> Option<i32> {
     if t.lcm || (t.mmin < 2 && t.mmin == t.mmag as u32) { return None; }
-    let [a,b,c] = v.each_ref().map(|p| p.q.to_bits());
+    let [a,b,c] = v.each_ref().map(|p| p.borrow().q.to_bits());
     if ((a ^ b) | (a ^ c)) >> 31 != 0 { return None; }
     let lo = f32::from_bits(a.min(b).min(c) & 0x7fff_ffff);
     let hi = f32::from_bits(a.max(b).max(c) & 0x7fff_ffff);
@@ -622,8 +785,17 @@ impl Recorder {
             last_load: None,
             xfer: None,
             run: None,
+            steady: Steady::default(),
+            #[cfg(test)]
+            wary: false,
             pre: Vec::new(),
+            pre_reads: Pages::default(),
+            pre_writes: Pages::default(),
+            after_writes: Pages::default(),
+            canvas: Default::default(),
+            alphas: super::alphas::Alphas::new(),
             batch: Vec::new(),
+            series: Vec::new(),
             key: None,
             zkey: None,
             breads: Pages::default(),
@@ -652,6 +824,7 @@ impl Recorder {
         self.last_load = None;
         self.xfer = None;
         self.forget_hi();
+        self.alphas.reset(gs);
         let t: &Transfer = &gs.xfer;
         if t.dir == XFER_HOST_TO_LOCAL {
             let mut r = XferRec {
@@ -687,6 +860,8 @@ impl Recorder {
         self.deferred = Pages::default();
         self.hi = Pages::default();
         self.drawn = Pages::default();
+        self.steady = Steady::default();
+        self.canvas.reset();
     }
 
     /// Start a submit at scale `k`.
@@ -697,9 +872,13 @@ impl Recorder {
         self.ctxs.clear();
         self.stream.clear();
         self.ops.clear();
+        self.canvas.begin();
+        self.alphas.begin();
         self.clut_slot = 0;
         self.k = k;
         self.last_ctx = None;
+        self.steady = Steady::default();
+        self.series.clear();
         self.stat_batches = 0;
         self.stat_prims = 0;
     }
@@ -711,7 +890,10 @@ impl Recorder {
         }
         match e {
             GsEvent::Prim(p) => self.prim(p),
-            GsEvent::RunStart(r) => self.run = Some(Run::new(r)),
+            GsEvent::RunStart(r) => match &mut self.run {
+                Some(run) => **run = Run::new(r),
+                None => self.run = Some(Box::new(Run::new(r))),
+            },
             GsEvent::RunData(d) => self.run_data(d.quads()),
             GsEvent::ClutLoad { tex0, texclut } => self.clut(tex0, texclut),
             GsEvent::Transfer {
@@ -766,6 +948,7 @@ impl Recorder {
         self.flush_batch();
         // Uploads that waited for it.
         if !self.pre.is_empty() { self.flush_batch(); }
+        self.resolve();
         if self.strips && self.scaled_only && self.k >= 3 && self.relaxed {
             super::surfaces::combine(&mut self.ops, &self.prims, &self.ctxs);
         }
@@ -949,74 +1132,15 @@ impl Recorder {
         pg
     }
 
-    fn info(kind: u32, v: &[Vertex; 3], c: &DrawCtx) -> Option<PrimInfo> {
-        let n = match kind {
-            PRIM_POINT => 1,
-            PRIM_SPRITE | PRIM_LINE | PRIM_LINE_STRIP => 2,
-            _ => 3,
-        };
-        let vs = &v[..n];
-        let minx = vs.iter().map(|v| v.x).min()?;
-        let maxx = vs.iter().map(|v| v.x).max()?;
-        let miny = vs.iter().map(|v| v.y).min()?;
-        let maxy = vs.iter().map(|v| v.y).max()?;
-        let sc = &c.scissor;
-        let x0 = (minx >> 4).max(sc.x0 as i32).max(0);
-        let x1 = ((maxx + 15) >> 4).min(sc.x1 as i32).min(2047);
-        let y0 = (miny >> 4).max(sc.y0 as i32).max(0);
-        let y1 = ((maxy + 15) >> 4).min(sc.y1 as i32).min(2047);
-        if x0 > x1 || y0 > y1 {
-            return None;
-        }
-        let mut fpages = Pages::default();
-        let f = &c.frame;
-        rect_pages(
-            &mut fpages,
-            f.fbp * 32,
-            f.fbw,
-            f.psm,
-            x0 as u32,
-            y0 as u32,
-            x1 as u32,
-            y1 as u32,
-        );
-        let mut zpages = Pages::default();
-        let zkey = if c.test.zte {
-            let z = &c.zbuf;
-            rect_pages(
-                &mut zpages,
-                z.zbp * 32,
-                f.fbw,
-                z.psm,
-                x0 as u32,
-                y0 as u32,
-                x1 as u32,
-                y1 as u32,
-            );
-            Some((z.zbp, z.psm))
-        } else {
-            None
-        };
-        Some(PrimInfo {
-            x0,
-            y0,
-            x1,
-            y1,
-            fpages,
-            zpages,
-            zkey,
-        })
-    }
-
     /// Texture-to-pixel 1:1 detection for the upscaled sampling policy.
-    fn anchors(kind: u32, v: &[Vertex; 3], c: &DrawCtx) -> u32 {
+    fn anchors(kind: u32, v: [&Vertex; 3], c: &DrawCtx) -> u32 {
         if !c.attr.tme {
             return 0;
         }
         let mut f = 0;
         match kind {
             PRIM_SPRITE => {
-                let (a, b) = (&v[0], &v[1]);
+                let (a, b) = (v[0], v[1]);
                 let (dx, dy) = (b.x as i64 - a.x as i64, b.y as i64 - a.y as i64);
                 let (du, dv) = if c.attr.fst {
                     (b.u as i64 - a.u as i64, b.v as i64 - a.v as i64)
@@ -1085,30 +1209,64 @@ impl Recorder {
     }
 
     fn prim(&mut self, p: &Prim) {
-        let _ = self.record(p.kind, &p.v, &p.ctx, None);
+        let _ = self.record(p.kind, p.v.each_ref(), &p.ctx, None);
     }
 
     /// Unpacks the next quadwords of the open geometry run and records
     /// the primitives they complete.
     fn run_data(&mut self, data: &[[u32; 4]]) {
         let Some(mut run) = self.run.take() else { return };
-        for q in data {
-            let d = (run.descs >> (4 * run.reg)) as u32 & 15;
-            run.reg = if run.reg + 1 == run.nreg { 0 } else { run.reg + 1 };
-            let (kind, n, off, ctx) = (run.feed.kind, run.needed, run.off, &run.ctx);
-            let known = &mut run.known;
-            run.feed.quad(d, q, |vq| {
-                let mut v = *vq;
-                for p in v.iter_mut().take(n) {
-                    p.x -= off.ofx as i32;
-                    p.y -= off.ofy as i32;
-                }
-                if let Some(i) = self.record(kind, &v, ctx, *known) {
-                    *known = Some(i);
-                }
-            });
+        if let Some(plan) = run.plan {
+            self.triangles(&mut run, plan, data);
+        } else {
+            for q in data {
+                let d = (run.descs >> (4 * run.reg)) as u32 & 15;
+                run.reg = if run.reg + 1 == run.nreg { 0 } else { run.reg + 1 };
+                let (kind, n, off, ctx) = (run.feed.kind, run.needed, run.off, &run.ctx);
+                let known = &mut run.known;
+                run.feed.quad(d, q, |vq| {
+                    let mut v = *vq;
+                    v.iter_mut().take(n).for_each(|v| shift(v, &off));
+                    if let Some(i) = self.record(kind, v.each_ref(), ctx, *known) {
+                        *known = Some(i);
+                    }
+                });
+            }
         }
         self.run = Some(run);
+    }
+
+    /// Whole loops of a run of triangles. A vertex stays where it was put
+    /// while the triangles it belongs to are recorded.
+    fn triangles(&mut self, run: &mut Run, plan: Plan, data: &[[u32; 4]]) {
+        let nreg = run.nreg as usize;
+        debug_assert!(data.len() % nreg == 0);
+        let (f, at) = (&mut run.feed, &mut run.at);
+        for l in data.chunks_exact(nreg) {
+            if let Some(q) = l.get(plan.st) { f.quad(DESC_STQ, q, |_| {}); }
+            if let Some(q) = l.get(plan.color) { f.quad(DESC_RGBA, q, |_| {}); }
+            if let Some(q) = l.get(plan.uv) { f.quad(DESC_UV, q, |_| {}); }
+            if let Some(q) = l.get(plan.fog) { f.quad(DESC_FOG, q, |_| {}); }
+            let q = &l[nreg - 1];
+            let mut v = if plan.fogged { f.vertex(DESC_XYZF2, q) } else { f.vertex(DESC_XYZ2, q) };
+            shift(&mut v, &run.off);
+            f.vq[at[f.vq_len]] = v;
+            if f.vq_len < 2 {
+                f.vq_len += 1;
+                continue;
+            }
+            if q[3] >> 15 & 1 == 0 {
+                let corners = [&f.vq[at[0]], &f.vq[at[1]], &f.vq[at[2]]];
+                if let Some(i) = self.triangle(f.kind, corners, &run.ctx, run.known) {
+                    run.known = Some(i);
+                }
+            }
+            match f.kind {
+                PRIM_TRIANGLE_STRIP => *at = [at[1], at[2], at[0]],
+                PRIM_TRIANGLE_FAN => *at = [at[0], at[2], at[1]],
+                _ => f.vq_len = 0,
+            }
+        }
     }
 
     /// Records one primitive. `known` carries the context index when the
@@ -1116,17 +1274,12 @@ impl Recorder {
     /// here, after the drops so a dropped primitive registers nothing).
     /// Returns the context index the primitive used, or `None` when it
     /// was dropped.
-    fn record(
-        &mut self,
-        kind: u32,
-        verts: &[Vertex; 3],
-        dc: &DrawCtx,
-        known: Option<u32>,
-    ) -> Option<u32> {
-        self.phases.note(kind, verts, dc);
-        // Triangle setup as the software renderer does it. A zero-area
-        // triangle is dropped before anything is read about its pages.
-        let mut v = *verts;
+    fn record(&mut self, kind: u32, verts: [&Vertex; 3], dc: &DrawCtx, known: Option<u32>) -> Option<u32> {
+        if matches!(kind, PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN) {
+            return self.triangle(kind, verts, dc, known);
+        }
+        let mut v = verts.map(|v| *v);
+        self.phases.note(kind, &v, dc);
         // A flat field clear or letterbox bar may end half a pixel
         // before the scissor edge due to the GS field offset. If it
         // covers the last native sample, cover its subpixels as well.
@@ -1144,35 +1297,166 @@ impl Recorder {
                 v[ix].x = right;
             }
         }
-        let mut area = 0i64;
-        let mut tl = 0u32;
-        let prov = rgba_word(&verts[2]);
-        if matches!(
-            kind,
-            PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN
-        ) {
-            let (a, mut b, mut c) = (v[0], v[1], v[2]);
-            area = edge(&a, &b, c.x as i64, c.y as i64);
-            if area == 0 {
-                return None;
-            }
-            if area < 0 {
-                std::mem::swap(&mut b, &mut c);
-                area = -area;
-            }
-            v = [a, b, c];
-            let ed = [(b, c), (c, a), (a, b)];
-            for (e, (s, t)) in ed.iter().enumerate() {
-                tl |= (top_left(s, t) as u32) << e;
-            }
-        }
-        let Some(inf) = Self::info(kind, verts, dc) else {
-            return None;
+        let corners = match kind {
+            PRIM_POINT => 1,
+            PRIM_SPRITE | PRIM_LINE | PRIM_LINE_STRIP => 2,
+            _ => 3,
         };
+        let b = bounds(&verts[..corners], &dc.scissor, kind == PRIM_SPRITE)?;
         let ctx = match known {
             Some(i) => i,
             None => self.ctx_index(dc),
         };
+        self.enter(kind, ctx, dc, &b);
+        let flags = Self::anchors(kind, verts, dc) | if self.steady.native { F_NATIVE_TEX } else { 0 };
+        // A sprite is flat as long as its two Q agree (any sample then has
+        // that Q); UV coordinates come with Q = 1.
+        let lod = match kind {
+            _ if !dc.attr.tme => None,
+            _ if dc.attr.fst => uniform_lod(&dc.tex1, &[Vertex { q: 1.0, ..Vertex::default() }; 3]),
+            PRIM_SPRITE if v[0].q == v[1].q => uniform_lod(&dc.tex1, &[v[0]; 3]),
+            _ => None,
+        };
+        let rules = lod.map_or(0, |lod| 8 | (lod as u32) << 16);
+        self.put([kind, ctx, flags], v.each_ref(), 0, [rgba_word(verts[2]), rules], b, [v[1].rgba[3]; 2]);
+        Some(ctx)
+    }
+
+    /// `record` for a triangle. Its setup is that of the software renderer.
+    #[inline]
+    fn triangle(&mut self, kind: u32, [a, b, c]: [&Vertex; 3], dc: &DrawCtx, known: Option<u32>) -> Option<u32> {
+        let provoking = c;
+        // Without an area it is dropped before anything is read about its
+        // pages.
+        let area = edge(a, b, c.x as i64, c.y as i64);
+        if area == 0 {
+            return None;
+        }
+        let (b, c) = if area < 0 { (c, b) } else { (b, c) };
+        let (v, area) = ([a, b, c], area.abs());
+        let near = bounds(&v, &dc.scissor, true)?;
+        let ctx = match known {
+            Some(i) => i,
+            None => self.ctx_index(dc),
+        };
+        self.enter(kind, ctx, dc, &near);
+        let native = self.steady.native;
+        let mut flags = Self::anchors(kind, v, dc) | if native { F_NATIVE_TEX } else { 0 };
+        if self.k > 1 {
+            let sloped = a.z != b.z || a.z != c.z;
+            // A depth clamped at the edge can occlude a later equal-Z
+            // decal. Only flat opaque panels need the native edge fill.
+            if sloped || dc.attr.abe { flags |= F_SAMPLE_ONLY; }
+            if sloped && native && projected_magnification(dc, v, area, self.k) {
+                flags |= F_PROJECTED_MAG;
+            }
+            // Optional smoothing also applies to nearest-only opaque draws.
+            if self.smooth_textures && sloped && native && !dc.attr.abe
+                && (!dc.tex0.tcc || !dc.test.ate || dc.test.atst == 1)
+            {
+                flags |= F_SMOOTH_3D;
+            }
+            // A non-tiling screen panel with its right edge at S=0 maps
+            // [-1,0) to a single image. Keep 1x and perspective draws exact.
+            if !sloped && native && !dc.attr.fst && dc.clamp.wms == 0 && dc.tex1.mmag && a.q > 0.0
+                && v.iter().all(|p| p.q == a.q && p.s >= -p.q && p.s <= 0.0)
+            {
+                let right = a.x.max(b.x).max(c.x);
+                if v.iter().all(|p| (p.x == right) == (p.s == 0.0)) && v.iter().any(|p| p.s < -0.5 * p.q) {
+                    flags |= F_END_U;
+                }
+            }
+        }
+        // Bits 0..2 are the edge rules. Bit 4 permits i32 edge setup
+        // for both passes. Bit 3 marks a uniform LOD in the upper half.
+        let mut rules = top_left(b, c) as u32 | (top_left(c, a) as u32) << 1 | (top_left(a, b) as u32) << 2;
+        if narrow_edges(&v, self.k) {
+            rules |= 16;
+        }
+        // UV coordinates come with Q = 1.
+        let lod = match () {
+            _ if !dc.attr.tme => None,
+            _ if dc.attr.fst => uniform_lod(&dc.tex1, &[Vertex { q: 1.0, ..Vertex::default() }; 3]),
+            _ => uniform_lod(&dc.tex1, &v),
+        };
+        if let Some(lod) = lod {
+            rules |= 8 | (lod as u32) << 16;
+        }
+        let alpha = if dc.attr.iip {
+            let [x, y, z] = [a.rgba[3], b.rgba[3], c.rgba[3]];
+            [x.min(y).min(z), x.max(y).max(z)]
+        } else {
+            [provoking.rgba[3]; 2]
+        };
+        self.put([kind, ctx, flags], v, area, [rgba_word(provoking), rules], near, alpha);
+        Some(ctx)
+    }
+
+    /// Writes the record of a primitive and adds it to the batch.
+    #[inline(always)]
+    fn put(&mut self, [kind, ctx, flags]: [u32; 3], v: [&Vertex; 3], area: i64, [provoking, rules]: [u32; 2], b: [i32; 4], alpha: [u8; 2]) {
+        let head = [ctx, self.clut_slot | self.steady.place, flags];
+        let mut w = [0u32; PW];
+        w[0] = kind;
+        w[1..4].copy_from_slice(&head);
+        for (w, x) in w[4..34].chunks_exact_mut(10).zip(v) {
+            w.copy_from_slice(&[
+                x.x as u32, x.y as u32, x.z, x.f as u32, rgba_word(x),
+                x.s.to_bits(), x.t.to_bits(), x.q.to_bits(), x.u, x.v,
+            ]);
+        }
+        w[34] = area as u32;
+        w[35] = (area >> 32) as u32;
+        w[36] = provoking;
+        w[37] = rules;
+        // Conservative, scissored bounds in native pixels. The scaled
+        // shader rejects uncovered lanes before interpolating attributes.
+        w[38] = b[0] as u32 | (b[1] as u32) << 16;
+        w[39] = b[2] as u32 | (b[3] as u32) << 16;
+        let first = self.batch.len() as u32;
+        self.batch.push(((self.prims.len() / PW) as u32, b));
+        self.prims.extend_from_slice(&w);
+        self.stat_prims += 1;
+        let shape = match kind { PRIM_TRIANGLE | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN => 3, PRIM_SPRITE => 6, _ => 0 };
+        let area = ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as u64;
+        let alpha = alpha.map(u32::from);
+        match self.series.last_mut() {
+            Some(s) if s.head == head && s.shape == shape => {
+                s.count += 1;
+                s.rect = [s.rect[0].min(b[0]), s.rect[1].min(b[1]), s.rect[2].max(b[2]), s.rect[3].max(b[3])];
+                s.area += area;
+                s.alpha = [s.alpha[0].min(alpha[0]), s.alpha[1].max(alpha[1])];
+            }
+            _ => self.series.push(Series { first, count: 1, head, shape, rect: b, area, alpha }),
+        }
+    }
+
+    /// Makes the pages under a primitive part of the batch, which ends before
+    /// it where it must. Leaves the place of its texture in `steady`.
+    #[inline(always)]
+    fn enter(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4]) {
+        #[cfg(test)]
+        if self.wary { self.steady = Steady::default(); }
+        let s = &self.steady;
+        if s.ctx != ctx || (s.fans && kind == PRIM_TRIANGLE_FAN) || !s.has(b) {
+            self.enter_pages(kind, ctx, dc, b);
+        }
+    }
+
+    #[inline(never)]
+    fn enter_pages(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4]) {
+        let [x0, y0, x1, y1] = b.map(|v| v as u32);
+        let pages = |base: u32, psm: u32| {
+            let mut out = Pages::default();
+            rect_pages(&mut out, base * 32, dc.frame.fbw, psm, x0, y0, x1, y1);
+            out
+        };
+        let fpages = pages(dc.frame.fbp, dc.frame.psm);
+        // A test that always passes and writes nothing leaves the depth
+        // buffer out of it, whatever else lies at its address.
+        let deep = dc.test.zte && !(dc.test.ztst == 1 && dc.zbuf.zmsk);
+        let zkey = deep.then_some((dc.zbuf.zbp, dc.zbuf.psm));
+        let zpages = zkey.map_or(Pages::default(), |(zbp, psm)| pages(zbp, psm));
         let key = FrameKey {
             fbp: dc.frame.fbp,
             fbw: dc.frame.fbw,
@@ -1183,7 +1467,7 @@ impl Recorder {
         // Leave copies, mipmaps, depth writes and wraparound alone.
         let t = &dc.tex0;
         let cl = &dc.clamp;
-        let feedback = if self.relaxed && self.k > 1 && kind == PRIM_TRIANGLE_FAN
+        let distorted = if self.relaxed && self.k > 1
             && dc.attr.tme && dc.attr.abe && dc.zbuf.zmsk
             && dc.frame.psm == PSMCT32 && t.psm == PSMCT32
             && dc.mip[0] == (dc.frame.fbp * 32, dc.frame.fbw)
@@ -1194,113 +1478,47 @@ impl Recorder {
             let words = (cl.maxv / 32 + 1) * dc.frame.fbw * 2048;
             (start + words <= 1 << 20).then_some((start, words))
         } else { None };
-        if !self.batch.is_empty() {
-            let zclash = matches!((self.zkey, inf.zkey), (Some(a), Some(b)) if a != b);
-            if self.key != Some(key)
-                || zclash
-                || self.feedback != feedback
-                || (feedback.is_none() && (self.writes_hit(&self.last_tex_pages)
-                    || inf.fpages.hits(&self.breads) || inf.zpages.hits(&self.breads)))
-                || inf.fpages.hits(&self.bz)
-                || inf.zpages.hits(&self.bf)
-                || self.names.late.any && (inf.fpages.hits(&self.names.late) || inf.zpages.hits(&self.names.late))
-            {
-                self.flush_batch();
-            }
+        let feedback = distorted.filter(|_| kind == PRIM_TRIANGLE_FAN);
+        let clash = |r: &Recorder| {
+            r.key != Some(key)
+                || matches!((r.zkey, zkey), (Some(a), Some(b)) if a != b)
+                || r.feedback != feedback
+                || (feedback.is_none() && (r.writes_hit(&r.last_tex_pages)
+                    || fpages.hits(&r.breads) || zpages.hits(&r.breads)))
+                || fpages.hits(&r.bz)
+                || zpages.hits(&r.bf)
+                || r.names.late.any && (fpages.hits(&r.names.late) || zpages.hits(&r.names.late))
+        };
+        if !self.batch.is_empty() && clash(self) {
+            self.flush_batch();
         }
         let place = self.texture_place(dc.attr.tme, feedback.is_some());
         self.feedback = feedback;
         self.key = Some(key);
-        if inf.zkey.is_some() {
-            self.zkey = inf.zkey;
+        if zkey.is_some() {
+            self.zkey = zkey;
         }
         if place >> 24 & 31 == 0 { self.breads.add(&self.last_tex_pages); }
-        self.bf.add(&inf.fpages);
-        self.bz.add(&inf.zpages);
-        let idx = (self.prims.len() / PW) as u32;
-        let mut w = [0u32; PW];
-        w[0] = kind;
-        w[1] = ctx;
-        w[2] = self.clut_slot | place;
+        self.bf.add(&fpages);
+        self.bz.add(&zpages);
         // Decided before this primitive's own writes: it samples memory
         // as earlier batches left it (feedback flushes the batch).
-        let native_tex = dc.attr.tme && !self.last_tex_pages.hits(&self.hi);
-        w[3] = Self::anchors(kind, verts, dc) | if native_tex { F_NATIVE_TEX } else { 0 };
-        if self.k > 1 && area != 0 {
-            let sloped = v[0].z != v[1].z || v[0].z != v[2].z;
-            // A depth clamped at the edge can occlude a later equal-Z
-            // decal. Only flat opaque panels need the native edge fill.
-            if sloped || dc.attr.abe { w[3] |= F_SAMPLE_ONLY; }
-            if sloped && native_tex && projected_magnification(dc, &v, area, self.k) {
-                w[3] |= F_PROJECTED_MAG;
-            }
-            // Optional smoothing also applies to nearest-only opaque draws.
-            if self.smooth_textures && sloped && native_tex && !dc.attr.abe
-                && (!dc.tex0.tcc || !dc.test.ate || dc.test.atst == 1)
-            {
-                w[3] |= F_SMOOTH_3D;
-            }
-        }
-        // A non-tiling screen panel with its right edge at S=0 maps
-        // [-1,0) to a single image. Keep 1x and perspective draws exact.
-        if self.k > 1 && native_tex && area != 0 && !dc.attr.fst
-            && dc.clamp.wms == 0 && dc.tex1.mmag && v[0].q > 0.0
-            && v.iter().all(|a| a.q == v[0].q && a.z == v[0].z && a.s >= -a.q && a.s <= 0.0)
-        {
-            let right = v[0].x.max(v[1].x).max(v[2].x);
-            if v.iter().all(|a| (a.x == right) == (a.s == 0.0))
-                && v.iter().any(|a| a.s < -0.5 * a.q)
-            {
-                w[3] |= F_END_U;
-            }
-        }
-        self.hi.add(&inf.fpages);
-        self.hi.add(&inf.zpages);
+        let native = dc.attr.tme && !self.last_tex_pages.hits(&self.hi);
+        self.hi.add(&fpages);
+        self.hi.add(&zpages);
         if self.scaled_only && self.k > 1 {
-            self.drawn.add(&inf.fpages);
-            self.drawn.add(&inf.zpages);
+            self.drawn.add(&fpages);
+            self.drawn.add(&zpages);
         }
-        for (i, x) in v.iter().enumerate() {
-            let b = 4 + i * 10;
-            w[b] = x.x as u32;
-            w[b + 1] = x.y as u32;
-            w[b + 2] = x.z;
-            w[b + 3] = x.f as u32;
-            w[b + 4] = rgba_word(x);
-            w[b + 5] = x.s.to_bits();
-            w[b + 6] = x.t.to_bits();
-            w[b + 7] = x.q.to_bits();
-            w[b + 8] = x.u;
-            w[b + 9] = x.v;
+        // One more like it would join, unless it reads what this one wrote.
+        let joins = feedback.is_none() && !clash(self);
+        let s = &mut self.steady;
+        if s.over != Some((key, zkey)) {
+            s.over = Some((key, zkey));
+            s.cells = [0; 64];
         }
-        w[34] = area as u32;
-        w[35] = (area >> 32) as u32;
-        w[36] = prov;
-        // Bits 0..2 are the edge rules. Bit 4 permits i32 edge setup
-        // for both passes. Bit 3 marks a uniform LOD in the upper half.
-        if area != 0 && narrow_edges(&v, self.k) {
-            tl |= 16;
-        }
-        // A sprite is flat as long as its two Q agree (any sample then has
-        // that Q); UV coordinates come with Q = 1.
-        let lod_of = match kind {
-            _ if !dc.attr.tme => None,
-            _ if dc.attr.fst => Some([Vertex { q: 1.0, ..Vertex::default() }; 3]),
-            PRIM_SPRITE => (v[0].q == v[1].q).then_some([v[0]; 3]),
-            _ => (area != 0).then_some(v),
-        };
-        if let Some(lod) = lod_of.and_then(|v| uniform_lod(&dc.tex1, &v)) {
-            tl |= 8 | ((lod as u32) << 16);
-        }
-        w[37] = tl;
-        // Conservative, scissored bounds in native pixels. The scaled
-        // shader rejects uncovered lanes before interpolating attributes.
-        w[38] = inf.x0 as u32 | ((inf.y0 as u32) << 16);
-        w[39] = inf.x1 as u32 | ((inf.y1 as u32) << 16);
-        self.prims.extend_from_slice(&w);
-        self.batch.push((idx, [inf.x0, inf.y0, inf.x1, inf.y1]));
-        self.stat_prims += 1;
-        Some(ctx)
+        s.put(b);
+        (s.ctx, s.fans, s.place, s.native) = (if joins { ctx } else { u32::MAX }, distorted.is_some(), place, native);
     }
 
     fn clut(&mut self, t: &Tex0, tc: &Texclut) {
@@ -1356,6 +1574,9 @@ impl Recorder {
         }
         let src = self.clut_slot;
         self.clut_slot += 1;
+        let known = cpsm == PSMCT32 && !t.csm && !pg.hits(&self.drawn);
+        self.alphas.load(t8, t.csa, known.then_some(t.cbp));
+        self.pre_reads.add(&pg);
         self.pre.push(PreOp::Clut {
             load,
             src,
@@ -1366,6 +1587,7 @@ impl Recorder {
     }
 
     fn fork(&mut self, pages: &Pages, to: u32, skip_same: bool) {
+        self.steady.ctx = u32::MAX;
         let base = self.stream.len() as u32;
         for p in pages.list() {
             let from = self.names.at[p as usize] as u32;
@@ -1379,6 +1601,7 @@ impl Recorder {
         if n != 0 {
             let mut p = [0; 16];
             (p[0], p[1]) = (base, n);
+            self.pre_reads.add(pages);
             self.pre.push(PreOp::Other(Op { kernel: Kernel::Fork, p, groups: n * 32 }));
         }
     }
@@ -1432,10 +1655,12 @@ impl Recorder {
             if self.names.after[i + 1..].is_empty() { self.names.after.pop(); }
         }
         self.names.after.push(op);
+        self.after_writes.add(w);
     }
 
     /// A pre-op that reads `r` and writes `w`.
     fn pre_op(&mut self, op: Op, r: &Pages, w: &Pages) {
+        self.steady.ctx = u32::MAX;
         if self.writes_hit(r) || self.writes_hit(w) || w.hits(&self.breads) || r.hits(&self.names.late) || w.hits(&self.names.late) {
             self.flush_batch();
         }
@@ -1444,6 +1669,8 @@ impl Recorder {
         {
             self.last_load = None;
         }
+        self.pre_reads.add(r);
+        self.pre_writes.add(w);
         self.pre.push(PreOp::Other(op));
     }
 
@@ -1475,6 +1702,7 @@ impl Recorder {
             p.dsay + h - 1,
         );
         let serial = sp.hits(&dp) || w > 2048 || h > 2048;
+        self.alphas.forget(&dp);
         self.consumers.add(&sp);
         self.targets.add(&dp);
         // Every sample plane is copied: the destination inherits the
@@ -1516,6 +1744,7 @@ impl Recorder {
         let Some(mut x) = self.xfer.take() else {
             return;
         };
+        self.steady.ctx = u32::MAX;
         let bits = psm_bits(x.psm) as u64;
         let avail = (x.bits / bits).min((x.total() - x.done) as u64) as u32;
         if avail > 0 {
@@ -1543,6 +1772,8 @@ impl Recorder {
                 x.sy + r1,
             );
             let serial = x.w > 2048 || x.h > 2048;
+            let whole = avail == x.total() && x.start == 0;
+            self.alphas.upload(x.bp, x.bw, x.psm, x.sx, x.sy, x.w, x.h, whole.then_some(&x.words[..]));
             let op = Op {
                 kernel: Kernel::Upload,
                 p: [
@@ -1586,6 +1817,12 @@ impl Recorder {
 
     /// Emits the batch's pre-ops and its draw.
     fn flush_batch(&mut self) {
+        if self.canvas.on {
+            let (reads, writes) = (self.pre_reads, self.pre_writes);
+            self.settle(Some(&reads));
+            self.leave(&writes);
+        }
+        self.pre_reads = Pages::default();
         // CLUT records can go straight into the stream. Emit each
         // consecutive range before the next non-CLUT operation.
         let mut base = self.stream.len();
@@ -1629,8 +1866,11 @@ impl Recorder {
             self.last_load = None;
         }
         self.batch.clear();
+        self.series.clear();
+        self.steady = Steady::default();
         self.names.clear();
         self.pre.extend(self.names.after.drain(..).map(PreOp::Other));
+        self.pre_writes = std::mem::take(&mut self.after_writes);
         self.key = None;
         self.feedback = None;
         self.zkey = None;
@@ -1672,6 +1912,18 @@ impl Recorder {
     /// Bins the batch into 8 x 8 tiles; one draw op per resolution.
     fn bin(&mut self) {
         self.stat_batches += 1;
+        if self.canvas.on {
+            if self.feedback.is_none() { return self.paint(); }
+            let (reads, frame, depth) = (self.breads, self.bf, self.bz);
+            self.settle(Some(&reads));
+            self.leave(&frame);
+            self.leave(&depth);
+        }
+        self.bin_kernels();
+    }
+
+    /// The batch with the kernels.
+    pub(super) fn bin_kernels(&mut self) {
         // Resolve wide fills and channel moves before expanding them into
         // tiles. Keep the original primitive order across every boundary.
         if self.triangle_pass && self.scaled_only && self.relaxed && self.k >= 3

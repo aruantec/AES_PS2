@@ -215,6 +215,8 @@ impl IopKernel {
                     Err(e) => self.reti(e),
                 }
             }
+            // TH_SELF is zero for APIs which do not accept the caller as a target.
+            "DeleteThread" if a0 == 0 => self.reti(KE_ILLEGAL_THID),
             "DeleteThread" => match self.thread_ix(a0) {
                 Some(i) if self.k.threads[i].status == THS_DORMANT => {
                     let st = self.k.threads[i].stack;
@@ -233,6 +235,7 @@ impl IopKernel {
                         (a1, self.arg(2))
                     };
                     self.start_thread(i, x0, x1);
+                    self.lay_context(i);
                     self.ret(0);
                     self.resched();
                 }
@@ -320,6 +323,8 @@ impl IopKernel {
                     self.k.threads[i].seq = self.k.ready_seq;
                 }
             }
+            "ReleaseWaitThread" | "iReleaseWaitThread" if a0 == 0 => self.reti(KE_ILLEGAL_THID),
+            "ReleaseWaitThread" | "iReleaseWaitThread" if Some(a0) == self.k.current => self.reti(KE_ILLEGAL_THID),
             "ReleaseWaitThread" | "iReleaseWaitThread" => match self.thread_ix(a0) {
                 Some(i) if self.k.threads[i].status & THS_WAIT != 0 => {
                     self.ret(0);
@@ -663,6 +668,12 @@ impl IopKernel {
                         self.ret(0);
                         self.block(Wait::Evf(a0, bits, mode, res));
                     }
+                } else if self.k.evfs[i].attr & 2 == 0
+                    && !self.waiting(|w| matches!(w, Wait::Evf(id, ..) if *id == a0)).is_empty()
+                {
+                    // A single-waiter event flag reports busy before the
+                    // poll's unsatisfied-condition result, as the IOP does.
+                    self.reti(KE_EVF_MULTI);
                 } else {
                     self.reti(KE_EVF_COND);
                 }
@@ -725,6 +736,12 @@ impl IopKernel {
                     } else {
                         self.k.mbxs[i].msgs.push_back(a1);
                     }
+                    let msgs: Vec<u32> = self.k.mbxs[i].msgs.iter().copied().collect();
+                    // IOP message headers are linked in a circular queue, so
+                    // guest traversal must see the same order as HLE status.
+                    for (n, &msg) in msgs.iter().enumerate() {
+                        self.w32(msg, msgs[(n + 1) % msgs.len()]);
+                    }
                 }
                 None => self.reti(KE_UNKNOWN_MBXID),
             },
@@ -733,6 +750,10 @@ impl IopKernel {
                     Some(i) => {
                         if let Some(m) = self.k.mbxs[i].msgs.pop_front() {
                             self.w32(a0, m);
+                            let msgs: Vec<u32> = self.k.mbxs[i].msgs.iter().copied().collect();
+                            for (n, &msg) in msgs.iter().enumerate() {
+                                self.w32(msg, msgs[(n + 1) % msgs.len()]);
+                            }
                             self.ret(0);
                         } else if name == "ReceiveMbx" {
                             if self.can_wait() {
@@ -768,14 +789,27 @@ impl IopKernel {
             "CreateFpl" | "CreateVpl" => {
                 let fixed = name == "CreateFpl";
                 let (attr, option, p2) = (self.r32(a0), self.r32(a0 + 4), self.r32(a0 + 8));
-                let (block, size) = if fixed {
-                    let bs = p2.div_ceil(4) * 4;
-                    (bs, bs * self.r32(a0 + 12))
+                if !fixed && attr & !0x201 != 0 {
+                    // VPL accepts only its waiter-order and memory-end bits;
+                    // unsupported attribute bits fail before allocation.
+                    self.reti(KE_ILLEGAL_ATTR);
+                    return true;
+                }
+                let (block, size, alloc_size) = if fixed {
+                    let bs = p2.saturating_add(3) / 4 * 4;
+                    (bs, bs * self.r32(a0 + 12), bs * self.r32(a0 + 12))
+                } else if (p2 as i32) < 0 || p2 >= 0x2000_0000 {
+                    // IOP VPL size subtraction wraps to -4 after its
+                    // 40-byte header for these malformed request sizes.
+                    (0, u32::MAX - 3, 8)
                 } else {
-                    (0, p2.div_ceil(8) * 8)
+                    let backing = p2.saturating_add(7) / 8 * 8;
+                    // The IOP reserves 40 bytes of each VPL block for its
+                    // control header; ReferVplStatus reports usable bytes.
+                    (0, backing.saturating_sub(40), backing)
                 };
                 let mode = if attr & 0x200 != 0 { 1 } else { 0 };
-                let base = self.alloc(mode, size.max(8), 0);
+                let base = self.alloc(mode, alloc_size.max(8), 0);
                 if base == 0 {
                     self.reti(KE_NO_MEMORY);
                     return true;
@@ -839,6 +873,9 @@ impl IopKernel {
                             });
                         }
                     }
+                    None if !fixed && (size as i32) < -7 => self.reti(KE_NO_MEMORY),
+                    None if !fixed && size > self.k.pools[i].size => self.reti(-427),
+                    None if !fixed => self.reti(KE_NO_MEMORY),
                     None => self.reti(KE_NO_MEMORY),
                 }
             }
@@ -943,21 +980,29 @@ impl IopKernel {
             }
             return Some(p.free.remove(0));
         }
-        let size = size.max(1).div_ceil(8) * 8;
-        let mut at = p.base;
+        let payload = if (size as i32) < 0 {
+            if (size as i32) < -7 { return None; }
+            0
+        } else { size.max(1) };
+        // Variable-pool blocks carry an 8-byte per-allocation header and
+        // round the combined extent to the pool's 8-byte alignment.
+        let size = if payload == 0 { 8 } else { payload.saturating_add(8).saturating_add(7) / 8 * 8 };
+        let mut at = p.base.saturating_add(40);
+        let end_pool = at.saturating_add(p.size);
         let mut used = p.used.clone();
         used.sort_unstable();
         for (a, s) in &used {
-            if at + size <= *a {
+            let occupied_start = a.saturating_sub(8);
+            if at.checked_add(size).is_some_and(|end| end <= occupied_start) {
                 break;
             }
-            at = at.max(a + s);
+            at = at.max(a.saturating_sub(8).saturating_add(*s));
         }
-        if at + size > p.base + p.size {
+        if at.checked_add(size).is_none_or(|end| end > end_pool) {
             return None;
         }
-        p.used.push((at, size));
-        Some(at)
+        p.used.push((at + 8, size));
+        Some(at + 8)
     }
 
     // ---- sysmem / loadcore -------------------------------------------------------
@@ -1077,8 +1122,13 @@ impl IopKernel {
                 let i = a0 as usize;
                 if i >= 64 {
                     self.reti(KE_ILLEGAL_INTRCODE);
-                } else if self.k.intr[i].is_some() {
+                } else if self.k.intr[i].as_ref().is_some_and(|h| h.func != 0) {
                     self.reti(KE_FOUND_HANDLER);
+                } else if self.arg(2) == 0 {
+                    // A null IOP interrupt callback is accepted as a
+                    // no-op and does not reserve the interrupt line.
+                    self.k.intr[i] = None;
+                    self.ret(0);
                 } else {
                     let gp = self.iop.cpu.gpr[28];
                     self.k.intr[i] = Some(Handler {
@@ -1094,6 +1144,8 @@ impl IopKernel {
                 let i = a0 as usize;
                 if i < 64 && self.k.intr[i].take().is_some() {
                     self.ret(0);
+                } else if i >= 64 {
+                    self.reti(KE_ILLEGAL_INTRCODE);
                 } else {
                     self.reti(KE_NOTFOUND_HANDLER);
                 }
@@ -1402,7 +1454,34 @@ impl IopKernel {
                     self.ret(v);
                 }
             }
-            "strtok" | "strtok_r" => self.ret(0),
+            "strtok" | "strtok_r" => {
+                let input = self.arg(0);
+                let delim = self.rstr(self.arg(1), 256).into_bytes();
+                let cursor_ptr = self.arg(2);
+                let start = if name == "strtok_r" {
+                    if input != 0 { input } else if cursor_ptr != 0 { self.r32(cursor_ptr) } else { 0 }
+                } else if input != 0 { input } else { self.strtok_cursor };
+                if start == 0 {
+                    if name == "strtok_r" && cursor_ptr != 0 { self.w32(cursor_ptr, 0); }
+                    if name == "strtok" { self.strtok_cursor = 0; }
+                    self.ret(0);
+                } else {
+                    let mut at = start;
+                    while delim.contains(&self.r8(at)) && self.r8(at) != 0 { at = at.wrapping_add(1); }
+                    if self.r8(at) == 0 {
+                        if name == "strtok_r" && cursor_ptr != 0 { self.w32(cursor_ptr, 0); }
+                        if name == "strtok" { self.strtok_cursor = 0; }
+                        self.ret(0);
+                    } else {
+                        let token = at;
+                        while self.r8(at) != 0 && !delim.contains(&self.r8(at)) { at = at.wrapping_add(1); }
+                        if self.r8(at) != 0 { self.w8(at, 0); at = at.wrapping_add(1); }
+                        if name == "strtok_r" && cursor_ptr != 0 { self.w32(cursor_ptr, at); }
+                        if name == "strtok" { self.strtok_cursor = at; }
+                        self.ret(token);
+                    }
+                }
+            }
             "sprintf" => {
                 let s = self.format(1, 2);
                 let mut b = s.into_bytes();
@@ -1489,20 +1568,28 @@ impl IopKernel {
             }
             let conv = b[i];
             i += 1;
-            let body = match conv {
-                b'd' | b'i' => (next() as i32).to_string(),
-                b'u' => next().to_string(),
-                b'x' => format!("{:x}", next()),
-                b'X' => format!("{:X}", next()),
-                b'p' => format!("{:x}", next()),
-                b'o' => format!("{:o}", next()),
+            let numeric = matches!(conv, b'd' | b'i' | b'u' | b'x' | b'X' | b'p' | b'o');
+            let raw = if numeric { next() } else { 0 };
+            let signed = conv == b'd' || conv == b'i';
+            let negative = signed && (raw as i32) < 0;
+            let mut body = match conv {
+                b'd' | b'i' if negative => (raw as i32).unsigned_abs().to_string(),
+                b'd' | b'i' => (raw as i32).to_string(),
+                b'u' => raw.to_string(),
+                b'x' => format!("{raw:x}"),
+                b'X' => format!("{raw:X}"),
+                b'p' => format!("{raw:x}"),
+                b'o' => format!("{raw:o}"),
                 b'c' => ((next() as u8) as char).to_string(),
                 b's' => {
                     let a = next();
                     let mut s = if a == 0 {
                         "(null)".to_string()
                     } else {
-                        self.rstr(a, 512)
+                        // Guest printf("%s") must preserve long buffered
+                        // scheduler reports; a 512-byte cap split the line
+                        // after ReceiveMbx in the IOP thread status test.
+                        self.rstr(a, 65_536)
                     };
                     if let Some(p) = prec {
                         s.truncate(p);
@@ -1512,22 +1599,43 @@ impl IopKernel {
                 b'%' => "%".to_string(),
                 _ => String::new(),
             };
-            let pad = width.saturating_sub(body.len());
-            if flags.contains('-') {
-                out += &body;
-                out += &" ".repeat(pad);
-            } else if flags.contains('0') && conv != b's' {
-                out += &"0".repeat(pad);
-                out += &body;
+            if numeric {
+                if let Some(p) = prec {
+                    if p > body.len() { body.insert_str(0, &"0".repeat(p - body.len())); }
+                }
+                let sign = if negative { "-" } else if signed && flags.contains('+') { "+" } else if signed && flags.contains(' ') { " " } else { "" };
+                let pad = width.saturating_sub(sign.len() + body.len());
+                if flags.contains('-') {
+                    out.push_str(sign);
+                    out.push_str(&body);
+                    out.push_str(&" ".repeat(pad));
+                } else if flags.contains('0') && prec.is_none() {
+                    out.push_str(sign);
+                    out.push_str(&"0".repeat(pad));
+                    out.push_str(&body);
+                } else {
+                    out.push_str(&" ".repeat(pad));
+                    out.push_str(sign);
+                    out.push_str(&body);
+                }
+                // Integer precision pads digits before field width; width
+                // zero-fill follows a sign just as the IOP sysclib does.
             } else {
-                out += &" ".repeat(pad);
+                let pad = width.saturating_sub(body.len());
+                if flags.contains('-') {
                 out += &body;
+                out += &" ".repeat(pad);
+                } else {
+                    out += &" ".repeat(pad);
+                    out += &body;
+                }
             }
         }
         out
     }
 
     pub(crate) fn tty_line(&mut self, s: &str) {
+        self.stdout.extend_from_slice(s.as_bytes());
         if self.tty {
             eprint!("{s}");
         }
@@ -1873,7 +1981,7 @@ impl IopKernel {
         match name {
             // A heap is a variable pool here: CreateHeap(size, flags).
             "CreateHeap" => {
-                let size = a0.div_ceil(8) * 8;
+                let size = a0.saturating_add(7) / 8 * 8;
                 let base = self.alloc(0, size.max(8), 0);
                 if base == 0 {
                     self.ret(0);

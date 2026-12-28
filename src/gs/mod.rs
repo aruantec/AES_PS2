@@ -296,7 +296,7 @@ impl Gs {
     /// CSR.RESET: drawing state, queue, transfer and events.
     /// assumption: local memory, the CLUT buffer and the PCRTC registers
     /// are kept.
-    fn reset_drawing(&mut self) {
+    pub(crate) fn reset_drawing(&mut self) {
         self.regs = [0; NREGS];
         // assumption: RGBAQ.Q powers on as 1.0 and PRMODECONT.AC as 1
         // (attributes from PRIM).
@@ -306,6 +306,31 @@ impl Gs {
         self.xfer = Transfer::default();
         self.csr &= CSR_FIELD | CSR_NFIELD;
         self.signal_held = None;
+    }
+
+    /// Trades what drawing works with, for a GS whose packets are taken care
+    /// of elsewhere. Local memory and the EE's registers stay, and so does a
+    /// transfer to the EE unless `other` began one of its own.
+    pub(crate) fn exchange_drawing(&mut self, other: &mut Gs) {
+        std::mem::swap(&mut self.regs, &mut other.regs);
+        std::mem::swap(&mut self.cbp0, &mut other.cbp0);
+        std::mem::swap(&mut self.cbp1, &mut other.cbp1);
+        std::mem::swap(&mut self.vq, &mut other.vq);
+        std::mem::swap(&mut self.vq_len, &mut other.vq_len);
+        std::mem::swap(&mut self.events, &mut other.events);
+        std::mem::swap(&mut self.local_draw, &mut other.local_draw);
+        if self.xfer.dir != transfer::XFER_LOCAL_TO_HOST || other.xfer.dir != transfer::XFER_NONE {
+            std::mem::swap(&mut self.xfer, &mut other.xfer);
+        }
+    }
+
+    /// The registers a picture is read out by.
+    pub(crate) fn display(&self) -> [u64; 9] {
+        [self.pmode, self.smode1, self.smode2, self.dispfb1, self.display1, self.dispfb2, self.display2, self.bgcolor, self.csr]
+    }
+
+    pub(crate) fn set_display(&mut self, r: [u64; 9]) {
+        [self.pmode, self.smode1, self.smode2, self.dispfb1, self.display1, self.dispfb2, self.display2, self.bgcolor, self.csr] = r;
     }
 
     fn log(&mut self, reg: u8, data: u64) {

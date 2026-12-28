@@ -203,6 +203,33 @@ non-overlapping triangles. The fragment stage writes the same swizzled
 memory as the compute renderer. Overlapping draws retain ordered tile
 processing. Set `AES_PS2_COMPUTE_ONLY=1` to compare the compute path.
 
+## Patches
+
+A patch file is plain text and changes a running game, for cheats or for
+more pictures per second:
+
+```text
+game = SLUS-20138
+
+[Example cheat]
+about = Text for the user.
+3A1234: 05
+
+[Example change]
+enabled = yes
+1011FC: 24030001 -> 24030000
+```
+
+`address: value` holds a value while the patch is on. `address: old -> new`
+replaces one, only where the old value is found, and puts it back when the
+patch is switched off. All numbers are hexadecimal; two, four or eight digits
+are one, two or four bytes. A value with a decimal point is a float.
+
+`patches::PatchFile::parse` reads a file, `patches::for_game` adds the patches
+that come with the core, and `Ps2::set_patches` / `enable_patch` apply them.
+The core ships "60 FPS" for Rayman 2: Revolution (USA). `patches::built_in`
+gives these patches as files; AES puts them into the user's folder.
+
 ## Boot modes
 
 - Built-in (default): no BIOS. The EE kernel services and the IOP-side
@@ -248,6 +275,15 @@ cargo test --release --workspace
 
 Real-game and real-BIOS tests are `#[ignore]` and read `PS2_GAME` /
 `PS2_BIOS`.
+
+## Contributors
+
+- [WhyIsSandwich](https://github.com/WhyIsSandwich): movie playback (IPU
+  timing, queued DMA restarts, SPU2 DMA completion), SIF1 transfers, IOP
+  and GIF timing, VU1 runahead, AVX2 code paths, the profiling and
+  debugging hooks behind `observe` and `debug`, presentation through a
+  window surface, compressed savestates, and shader caches on systems
+  with several graphics adapters.
 
 ## License
 

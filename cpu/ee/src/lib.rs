@@ -75,7 +75,7 @@ pub use exec::{DIV_LATENCY, HAS_LL_SC, LWR_PARTIAL_SIGN_EXTENDS, MULT_LATENCY};
 pub use fpu::fcr;
 pub use fpu::{FCR0_VALUE, FCR31_RESET, FDIV_CYCLES, FRSQRT_CYCLES, FSQRT_CYCLES};
 pub use tlb::{ENTRYHI_BITS, ENTRYLO0_BITS, ENTRYLO1_BITS, PAGEMASK_BITS};
-pub use tlb::{TLB_ENTRIES, TlbEntry};
+pub use tlb::{P_U, TLB_ENTRIES, TlbEntry};
 
 use aruan_snap::{Reader, Writer};
 
@@ -125,6 +125,14 @@ pub trait EeBus {
     /// the index ops. The cache itself is not modelled; a system can use
     /// this to keep DMA coherent with the EE's stores. Default: nothing.
     fn cache_op(&mut self, _op: u32, _addr: u32) {}
+    /// RAM pages where the data cache and the memory under it differ. Only
+    /// there does an access past the cache ([`P_U`]) ask the next two.
+    fn apart(&self) -> &[u32] { &[] }
+    /// Memory under a cached line, for a load past the cache of at most a
+    /// quadword; `false`: there is nothing but what the EE sees.
+    fn load_under(&mut self, _addr: u32, _out: &mut [u8]) -> bool { false }
+    /// The same for a store.
+    fn store_under(&mut self, _addr: u32, _v: &[u8]) -> bool { false }
     /// (INT0, INT1) levels: INT0 from the INTC -> Cause.IP2, INT1 from
     /// the DMAC -> Cause.IP3. Polled before every instruction.
     fn interrupts(&mut self) -> (bool, bool) {
@@ -158,7 +166,7 @@ pub trait EeBus {
     /// HLE hook, called before the instruction at `cpu.pc` runs. Return
     /// `true` when the hook has handled it (the instruction is skipped;
     /// `pc` / registers must have been updated by the hook).
-    fn hle(&mut self, _cpu: &mut EeRegs) -> bool {
+    fn hle(&mut self, _cpu: &mut EeRegs, _scratchpad: &mut [u8]) -> bool {
         false
     }
     /// Extra service time, consumed once after a successful HLE hook.
@@ -451,7 +459,7 @@ impl Ee {
             self.raise(Exc::Int, cur, delay);
             return self.tick(EXCEPTION_CYCLES, None);
         }
-        if bus.hle(&mut self.r) {
+        if bus.hle(&mut self.r, &mut self.scratchpad[..]) {
             self.r.gpr[0] = 0;
             self.sync_map();
             return self.tick(HLE_CYCLES + bus.take_hle_cycles(), None);
@@ -789,7 +797,7 @@ impl Ee {
         self.r.pc = saved_next;
         self.r.next_pc = saved_next.wrapping_add(4);
         self.r.in_delay = false;
-        match self.exec(bus, inst, cur) {
+        match self.exec(bus, inst, cur, delay) {
             Ok(c) => self.tick(c, Some((inst.op, delay))),
             Err(Exc::Stall) => {
                 self.r.pc = cur;
@@ -868,6 +876,18 @@ impl Ee {
         })
     }
 
+    /// Loads and stores at `va` go past the data cache.
+    #[inline]
+    pub fn past_cache(&self, va: u32) -> bool { self.pages[(va >> 12) as usize] & tlb::P_U != 0 }
+
+    /// Memory at `va`, where the bus tells it from what the cache shows.
+    #[inline]
+    pub(crate) fn under<B: EeBus, const N: usize>(&self, bus: &mut B, va: u32, a: u32) -> Option<[u8; N]> {
+        if bus.apart().is_empty() || !self.past_cache(va) { return None; }
+        let mut v = [0; N];
+        bus.load_under(a, &mut v).then_some(v)
+    }
+
     /// Translates a virtual address the way a data load in the current
     /// mode would, without side effects: `Some((address, is_scratchpad))`
     /// (a scratchpad offset when `is_scratchpad`).
@@ -905,6 +925,7 @@ impl Ee {
             return Err(Exc::AdEL(va));
         }
         Ok(match self.xlate(va, false)? {
+            Loc::Bus(a) if let Some(v) = self.under(bus, va, a) => v,
             Loc::Bus(a) => match N {
                 1 => from(&[bus.read8(a)]),
                 2 => from(&bus.read16(a).to_le_bytes()),
@@ -928,6 +949,7 @@ impl Ee {
             return Err(Exc::AdES(va));
         }
         match self.xlate(va, true)? {
+            Loc::Bus(a) if !bus.apart().is_empty() && self.past_cache(va) && bus.store_under(a, &v) => {}
             Loc::Bus(a) => match N {
                 1 => bus.write8(a, v[0]),
                 2 => bus.write16(a, u16::from_le_bytes(from(&v))),

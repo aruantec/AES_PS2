@@ -1,0 +1,15 @@
+# This patch comes with AruanPS2. You can change it here. Delete the file to
+# get the original back.
+game = SLUS-20138
+title = Rayman 2: Revolution (USA)
+
+# The end of a picture waits until the V-BLANK counter is above a floor of
+# one, that is for two of them. With a floor of zero one is enough. The game
+# measures how long its pictures take and moves everything by that. The
+# lines around the change only check that this is the code meant here.
+[60 FPS]
+about = Draws 60 pictures per second instead of 30. The game keeps its speed.
+enabled = yes
+1011F8: 10400003 -> 10400003
+1011FC: 24030001 -> 24030000
+101200: 8F838E28 -> 8F838E28

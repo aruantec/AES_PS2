@@ -296,7 +296,7 @@ impl IopKernel {
                 let cd = &mut self.k.cd;
                 cd.st_rd = (rd + k) % max;
                 cd.st_avail -= k;
-                self.emit_now(blocks, None, false);
+                self.emit_read(blocks, ee, ee + k * 2048);
                 k
             }
             _ => 1,
@@ -343,6 +343,22 @@ impl IopKernel {
             }
             0 => {
                 let name = cstr_at(send, 4, 256);
+                let lower = name.trim().to_ascii_lowercase();
+                if lower.starts_with("host:") {
+                    let Some(bytes) = self.host_files.get(&lower) else {
+                        self.note(format!("fileio open {name}: not found"));
+                        answer(self, neg(-2), Vec::new());
+                        return;
+                    };
+                    let fd = self.file_slot(File {
+                        size: bytes.len().min(u32::MAX as usize) as u32,
+                        dev: 1,
+                        ..Default::default()
+                    });
+                    self.host_fds.insert(fd, lower);
+                    answer(self, fd, Vec::new());
+                    return;
+                }
                 if !name.to_ascii_lowercase().starts_with("cdrom") {
                     self.note(format!("fileio open {name}: no device"));
                     answer(self, neg(-19), Vec::new());
@@ -370,10 +386,12 @@ impl IopKernel {
                 }
             }
             1 => {
-                let i = w(0).wrapping_sub(3) as usize;
+                let fd = w(0);
+                let i = fd.wrapping_sub(3) as usize;
                 let r = match self.k.files.get_mut(i) {
                     Some(f @ Some(_)) => {
                         *f = None;
+                        self.host_fds.remove(&fd);
                         0
                     }
                     _ => neg(-9),
@@ -384,16 +402,34 @@ impl IopKernel {
                 // fd, EE buffer, size, remainder area.
                 let (fd, ptr, size, rd) = (w(0), w(1), w(2), w(3));
                 let i = fd.wrapping_sub(3) as usize;
-                let Some(Some(f)) = self
-                    .k
-                    .files
-                    .get(i)
-                    .cloned()
-                    .filter(|f| f.as_ref().is_some_and(|f| f.dev == 0))
-                else {
+                let Some(Some(f)) = self.k.files.get(i).cloned() else {
                     answer(self, neg(-9), Vec::new());
                     return;
                 };
+                if f.dev == 1 {
+                    let Some(path) = self.host_fds.get(&fd) else {
+                        answer(self, neg(-9), Vec::new());
+                        return;
+                    };
+                    let Some(bytes) = self.host_files.get(path) else {
+                        answer(self, neg(-2), Vec::new());
+                        return;
+                    };
+                    let n = size.min(f.size.saturating_sub(f.pos));
+                    let start = f.pos as usize;
+                    let end = start.saturating_add(n as usize).min(bytes.len());
+                    let data = bytes[start..end].to_vec();
+                    let n = data.len() as u32;
+                    if let Some(Some(file)) = self.k.files.get_mut(i) { file.pos += n; }
+                    let mut extra = vec![(ptr, data)];
+                    if rd != 0 { extra.push((rd, vec![0; 16])); }
+                    answer(self, n, extra);
+                    return;
+                }
+                if f.dev != 0 {
+                    answer(self, neg(-9), Vec::new());
+                    return;
+                }
                 let n = size.min(f.size.saturating_sub(f.pos));
                 if let Some(Some(f)) = self.k.files.get_mut(i) {
                     f.pos += n;
@@ -416,6 +452,22 @@ impl IopKernel {
                 }
                 job.rem = rd;
                 self.cd_queue(job, ctx);
+            }
+            3 => {
+                // write(fd, EE buffer, size): the HLE console streams are
+                // host-captured; other descriptors remain unsupported.
+                let (fd, ptr, size) = (w(0), w(1), w(2));
+                if fd != 1 && fd != 2 {
+                    answer(self, neg(-9), Vec::new());
+                    return;
+                }
+                let at = (ptr & 0x1fff_ffff) as usize;
+                let Some(bytes) = ctx.ee_ram.get(at..at.saturating_add(size as usize)) else {
+                    answer(self, neg(-14), Vec::new());
+                    return;
+                };
+                self.stdout.extend_from_slice(bytes);
+                answer(self, size, Vec::new());
             }
             4 => {
                 let (fd, off, whence) = (w(0), w(1) as i32, w(2));

@@ -9,7 +9,7 @@ use super::*;
 use crate::gs::prim::DrawCtx;
 use crate::gs::regs::*;
 
-fn gpu() -> Option<GsGpu> {
+pub(super) fn gpu() -> Option<GsGpu> {
     match GsGpu::open() {
         Ok(g) => Some(g),
         Err(e) if e.contains("adapter") || e.contains("64-bit") || e.contains("forced") => {
@@ -20,31 +20,69 @@ fn gpu() -> Option<GsGpu> {
     }
 }
 
-struct Rng(u64);
+#[test]
+fn transfer_pages_match_full_readback_and_preserve_unrelated_memory() {
+    use crate::gs::transfer::{Transfer, XFER_LOCAL_TO_HOST};
+    let Some(mut gpu) = gpu() else { return };
+    let mut source = Gs::new();
+    for (i, dst) in source.mem.chunks_exact_mut(4).enumerate() {
+        dst.copy_from_slice(&(i as u32 ^ 0x9a32_5bd1).to_le_bytes());
+    }
+    source.clut.fill(0x5432);
+    for k in [1, 3] {
+        gpu.set_scale(k);
+        gpu.upload_all(&source);
+        if gpu.scale() > 1 {
+            // Plane zero is now authoritative, including nonzero page offsets.
+            gpu.core.queue.write_buffer(&gpu.nat, 0, &vec![0; MEM_SIZE]);
+            gpu.stale = true;
+        }
+        let mut target = Gs::new();
+        for psm in [PSMZ32, PSMCT24, PSMCT16S, PSMT8, PSMT4] {
+            let t = Transfer { dir: XFER_LOCAL_TO_HOST, psm, bp: 0xe01, bw: 8,
+                sx: 235, sy: 91, w: 32, h: 42, ..Default::default() };
+            target.mem.fill(0);
+            target.xfer = t;
+            source.xfer = t;
+            gpu.sync_transfer(&mut target);
+            assert_eq!(target.mem[0], 0);
+            assert_eq!(target.clut[0], 0);
+            while let Some(w) = source.read_transfer() {
+                assert_eq!(target.read_transfer(), Some(w), "scale={k} psm={psm}");
+            }
+            assert!(target.read_transfer().is_none());
+        }
+        gpu.sync_to(&mut target);
+        assert!(target.mem == source.mem);
+        assert_eq!(target.clut, source.clut);
+    }
+}
+
+pub(super) struct Rng(pub u64);
 
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub fn next(&mut self) -> u32 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (self.0 >> 33) as u32
     }
-    fn below(&mut self, n: u32) -> u32 {
+    pub fn below(&mut self, n: u32) -> u32 {
         self.next() % n.max(1)
     }
-    fn range(&mut self, a: i32, b: i32) -> i32 {
+    pub fn range(&mut self, a: i32, b: i32) -> i32 {
         a + self.below((b - a + 1) as u32) as i32
     }
-    fn chance(&mut self, pct: u32) -> bool {
+    pub fn chance(&mut self, pct: u32) -> bool {
         self.below(100) < pct
     }
-    fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+    pub fn pick<T: Copy>(&mut self, v: &[T]) -> T {
         v[self.below(v.len() as u32) as usize]
     }
 }
 
-fn pack_pixels(bits: u32, px: &[u32]) -> Vec<u64> {
+pub(super) fn pack_pixels(bits: u32, px: &[u32]) -> Vec<u64> {
     let mut out = Vec::new();
     let (mut acc, mut n) = (0u128, 0u32);
     for &p in px {
@@ -723,7 +761,15 @@ fn random_streams_match_software_at_1x() {
 
 #[test]
 fn shared_edge_at_four_times_scale_and_overlapping_draws() {
+    for canvas in [false, true] { shared_edge(canvas); }
+}
+
+/// Above 1x the canvas draws triangles where the card can; the hardware
+/// triangle pass does on all others.
+fn shared_edge(canvas: bool) {
     let Some(mut p) = Pair::new(9, false) else { return };
+    p.gpu.rasterize = canvas;
+    let canvas = canvas && p.gpu.core.canvas.is_some();
     p.gpu.set_scale(4);
     let g = &mut p.gs;
     g.write_reg(FRAME_1, 64 | 4 << 16);
@@ -739,7 +785,9 @@ fn shared_edge_at_four_times_scale_and_overlapping_draws() {
         for (x,y) in points { g.write_reg(XYZ2, x | y << 16 | 1 << 32); }
     }
     p.check("adjacent triangles");
-    if p.gpu.core.triangles.is_some() {
+    if canvas {
+        assert!(p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Mesh));
+    } else if p.gpu.core.triangles.is_some() {
         assert!(p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Triangles));
     }
     for color in [0x8012_3123, 0x8044_4466] {
@@ -1278,9 +1326,17 @@ fn upscaled_geometry_fills_every_sample_of_a_covered_pixel() {
 /// native pixels fills every sample of column and row 255.
 #[test]
 fn hardware_triangle_pass_fills_every_sample_of_a_covered_pixel() {
+    for canvas in [false, true] { covered_pixel(canvas); }
+}
+
+/// With `canvas` the same through the drawing that has replaced the pass on
+/// cards that can do it.
+fn covered_pixel(canvas: bool) {
     let Some(mut p) = Pair::new(1, false) else {
         return;
     };
+    p.gpu.rasterize = canvas;
+    let pass = if canvas && p.gpu.core.canvas.is_some() { Kernel::Mesh } else { Kernel::Triangles };
     const OLD: u32 = 0x80FF_FFFF;
     const NEW: u32 = 0x8040_3020;
     let k = 4u32;
@@ -1304,8 +1360,8 @@ fn hardware_triangle_pass_fills_every_sample_of_a_covered_pixel() {
     }
     p.check("hardware triangles");
     assert!(
-        p.gpu.rec.ops.iter().any(|op| op.kernel == Kernel::Triangles && op.p[1] == k),
-        "the batch did not take the hardware triangle pass"
+        p.gpu.rec.ops.iter().any(|op| op.kernel == pass && (pass == Kernel::Mesh || op.p[1] == k)),
+        "the batch did not take {pass:?}"
     );
     let planes = p.gpu.read_planes();
     let mut ones = Vec::new();
@@ -1656,6 +1712,7 @@ fn filters_match_their_cpu_references() {
                         smooth: n % 2 == 0,
                         out_size: if n % 3 == 0 { Some((100, 77)) } else { None },
                         post: [Post::None, Post::Aa, Post::Sharpen(150)][n % 3],
+                        tag: 0,
                     };
                     n += 1;
                     let mut c = Crtc {
@@ -1987,6 +2044,36 @@ fn a_texture_replaced_between_sprites_keeps_them_in_few_batches() {
             let block = plane_block(&planes, k, 1, i % 8 * 8 + 5, i / 8 * 8 + 5);
             assert!(block.iter().all(|&c| c as u64 == color(i as u64)), "k {k} sprite {i}: {block:x?}");
         }
+    }
+}
+
+/// Small sprites out of a texture at the address of a depth buffer they
+/// neither test nor write (the screen full of noise in Crash Bandicoot: The
+/// Wrath of Cortex, 8192 of them): few batches, the same picture.
+#[test]
+fn a_depth_buffer_out_of_use_does_not_part_sprites() {
+    for k in [1u32, 4] {
+        let Some(mut p) = Pair::new(11, true) else { return };
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 1 << 16);
+        g.write_reg(ZBUF_1, 2 | 1 << 32);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+        g.write_reg(TEX0_1, 2 * 32 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+        for i in 0..256u64 {
+            let (x, y) = (i % 16 * 64, i / 16 * 64);
+            let (u, v) = (i * 7 % 60 * 16, i * 11 % 60 * 16);
+            g.write_reg(UV, u | v << 16);
+            g.write_reg(XYZ2, x | y << 16);
+            g.write_reg(UV, u + 64 | (v + 64) << 16);
+            g.write_reg(XYZ2, x + 64 | (y + 64) << 16);
+        }
+        p.flush();
+        let batches = p.gpu.stats.0;
+        assert!((1..=4).contains(&batches), "k {k}: {batches} batches");
+        p.check(&format!("k {k}"));
     }
 }
 

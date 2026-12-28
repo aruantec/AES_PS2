@@ -70,29 +70,33 @@ impl Feed {
                 (FOG, self.fog)
             }
             DESC_XYZF2 | DESC_XYZ2 => {
-                let draw = q[3] >> 15 & 1 == 0;
-                let (z, f) = if d == DESC_XYZF2 {
-                    ((q[2] >> 4) & 0xFF_FFFF, (q[3] >> 4) as u8)
-                } else {
-                    (q[2], (self.fog >> 56) as u8)
-                };
-                let v = Vertex {
-                    x: (q[0] & 0xFFFF) as i32,
-                    y: (q[1] & 0xFFFF) as i32,
-                    z,
-                    f,
-                    rgba: (self.rgbaq as u32).to_le_bytes(),
-                    s: f32::from_bits(self.st as u32),
-                    t: f32::from_bits((self.st >> 32) as u32),
-                    q: f32::from_bits((self.rgbaq >> 32) as u32),
-                    u: self.uv as u32 & 0x3FFF,
-                    v: (self.uv >> 16) as u32 & 0x3FFF,
-                };
-                self.kick(v, draw, emit);
+                self.kick(self.vertex(d, q), q[3] >> 15 & 1 == 0, emit);
                 Self::xyz(d, q)
             }
             _ => return None,
         })
+    }
+
+    /// The vertex an XYZ descriptor makes of the registers.
+    #[inline(always)]
+    pub fn vertex(&self, d: u32, q: &[u32; 4]) -> Vertex {
+        let (z, f) = if d == DESC_XYZF2 {
+            ((q[2] >> 4) & 0xFF_FFFF, (q[3] >> 4) as u8)
+        } else {
+            (q[2], (self.fog >> 56) as u8)
+        };
+        Vertex {
+            x: (q[0] & 0xFFFF) as i32,
+            y: (q[1] & 0xFFFF) as i32,
+            z,
+            f,
+            rgba: (self.rgbaq as u32).to_le_bytes(),
+            s: f32::from_bits(self.st as u32),
+            t: f32::from_bits((self.st >> 32) as u32),
+            q: f32::from_bits((self.rgbaq >> 32) as u32),
+            u: self.uv as u32 & 0x3FFF,
+            v: (self.uv >> 16) as u32 & 0x3FFF,
+        }
     }
 
     /// The vertex queue of `Gs::vertex_with_context`.
@@ -156,7 +160,8 @@ impl RunStart {
     }
 }
 
-/// Quadwords of the run opened by the last [`RunStart`].
+/// Quadwords of the run opened by the last [`RunStart`]: whole loops of its
+/// descriptor list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RunData {
     q: [[u32; 4]; RUN_QW],
@@ -230,12 +235,19 @@ pub(super) fn take(gs: &mut Gs, descs: u64, nreg: u32, q: u32, data: &[[u32; 4]]
         s.run_start += 1;
     });
     events.push(super::GsEvent::RunStart(RunStart { attr, regs, feed, descs, nreg }));
-    let (full, rest) = data.as_chunks::<RUN_QW>();
-    events.extend(full.iter().map(|q| super::GsEvent::RunData(RunData { q: *q, len: RUN_QW as u8 })));
-    if !rest.is_empty() {
-        let mut d = RunData { q: [[0; 4]; RUN_QW], len: rest.len() as u8 };
-        d.q[..rest.len()].copy_from_slice(rest);
-        events.push(super::GsEvent::RunData(d));
+    let whole = RUN_QW / step * step;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let n = whole.min(rest.len());
+        // A copy of fixed length is the faster one. Nobody looks at what
+        // lies behind the end.
+        let q = rest.first_chunk::<RUN_QW>().copied().unwrap_or_else(|| {
+            let mut q = [[0; 4]; RUN_QW];
+            q[..n].copy_from_slice(&rest[..n]);
+            q
+        });
+        events.push(super::GsEvent::RunData(RunData { q, len: n as u8 }));
+        rest = &rest[n..];
     }
     // Only the last vertices stay visible. Three of them fill the queue;
     // their colour may come from the loop before and its Q from the one
@@ -297,7 +309,7 @@ const RUN_MIN: usize = 8;
 
 /// `events` with every run replaced by the primitives it stands for.
 #[cfg(test)]
-pub(super) fn expand(events: &[super::GsEvent]) -> Vec<super::GsEvent> {
+pub(crate) fn expand(events: &[super::GsEvent]) -> Vec<super::GsEvent> {
     use super::{GsEvent, Prim};
     let mut out = Vec::new();
     let mut open = None;

@@ -64,6 +64,10 @@ const RACE: u32 = 16;
 /// and running again what started early without all of its input as this many.
 const MISS: u32 = 4;
 
+/// A program somebody waits for that has not ended after this many cycles
+/// may never do: it comes back in the middle, at the machine's clock.
+const ENDLESS: u64 = 1 << 21;
+
 const EMPTY: u32 = 0;
 const POSTED: u32 = 1;
 const RUNNING: u32 = 2;
@@ -177,18 +181,26 @@ impl Writes {
     #[inline]
     fn collect_mask(&mut self, first: usize, vu: &Vu, i: usize, mut left: u64) {
         while left != 0 {
-            let nibble = left.trailing_zeros() as usize / 4;
-            left >>= 4 * nibble;
-            let mask = left as u8 & 15;
-            // As many quadwords as have the same words written.
-            let n = ((left ^ mask as u64 * 0x1111_1111_1111_1111).trailing_zeros() as usize / 4).min(16 - nibble);
-            left = if 4 * (nibble + n) == 64 { 0 } else { left >> (4 * n) << (4 * (nibble + n)) };
-            let q = i * 16 + nibble;
+            let bit = left.trailing_zeros() & !3;
+            let run = left >> bit;
+            let mask = run as u8 & 15;
+            // The common case overwrites every lane. Count its words
+            // directly and skip the full run in the original group.
+            let bits = if mask == 15 { run.trailing_ones() } else {
+                (run ^ mask as u64 * 0x1111_1111_1111_1111).trailing_zeros()
+            } & !3;
+            left &= u64::MAX.checked_shl(bit + bits).unwrap_or(0);
+            let n = bits as usize / 4;
+            let q = i * 16 + bit as usize / 4;
             match self.spans[first..].last_mut() {
                 Some(s) if s.mask == mask && s.q as usize + s.n as usize == q => s.n += n as u16,
                 _ => self.spans.push(Span { q: q as u16, n: n as u16, mask, at: self.bytes.len() as u32 }),
             }
-            self.bytes.extend_from_slice(&vu.data[q * 16..(q + n) * 16]);
+            if n == 1 {
+                self.bytes.extend_from_slice(&vu.data[q * 16..][..16]);
+            } else {
+                self.bytes.extend_from_slice(&vu.data[q * 16..(q + n) * 16]);
+            }
         }
     }
 
@@ -241,7 +253,7 @@ struct Kicks {
 /// On cache lines of its own (two: processors fetch them in pairs). One
 /// thread polls most of these fields while the other works on its own.
 #[repr(align(128))]
-struct Apart<T>(T);
+pub(crate) struct Apart<T>(pub T);
 impl<T> std::ops::Deref for Apart<T> {
     type Target = T;
     fn deref(&self) -> &T { &self.0 }
@@ -276,6 +288,11 @@ struct Shared {
     went_on: Apart<AtomicBool>,
     /// The machine wants the unit back from the end of the program before.
     cancel: Apart<AtomicBool>,
+    /// The program goes no further than this clock.
+    fence: Apart<AtomicU64>,
+    /// It stands at the fence: the machine wants the unit as it was at this
+    /// clock.
+    recall: AtomicU64,
 }
 
 pub struct Ahead {
@@ -351,6 +368,8 @@ impl Ahead {
             ended: Mutex::new(None),
             went_on: Apart(AtomicBool::new(false)),
             cancel: Apart(AtomicBool::new(false)),
+            fence: Apart(AtomicU64::new(u64::MAX)),
+            recall: AtomicU64::new(u64::MAX),
         });
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
@@ -507,6 +526,7 @@ impl Ahead {
             self.poll();
             if self.done.is_some() || self.ended.is_some() { return self.answer(); }
             std::hint::spin_loop();
+            std::hint::spin_loop();
         }
     }
 
@@ -560,8 +580,11 @@ impl Ahead {
             // that is the progress of the next one.
             while self.done.is_none() && self.ended.is_none() && self.seen < at {
                 self.seen = self.shared.progress.load(Acquire);
-                if self.seen < at { std::hint::spin_loop(); }
                 self.poll();
+                if self.done.is_none() && self.ended.is_none() && self.seen < at {
+                    std::hint::spin_loop();
+                    std::hint::spin_loop();
+                }
             }
             // The next program starts from a unit that has every write.
             if self.done.is_some() { self.answer(); }
@@ -614,6 +637,7 @@ impl Ahead {
                 }
             }
             std::hint::spin_loop();
+            std::hint::spin_loop();
         }
         self.hand_on();
         let end = match (&self.ended, &self.done) {
@@ -663,10 +687,19 @@ impl Ahead {
 
     /// Looks how far the worker is. With `ended` set `done` is the next
     /// program.
+    #[inline(always)]
     fn poll(&mut self) {
         let s = &self.shared;
         let done = self.done.is_none() && s.state.load(Acquire) == DONE;
-        if s.went_on.load(Acquire) {
+        // Keep locks and slot transfers out of the progress polling loops.
+        let advanced = s.went_on.load(Acquire);
+        if done || advanced { self.receive(done, advanced); }
+    }
+
+    #[inline(never)]
+    fn receive(&mut self, done: bool, advanced: bool) {
+        let s = &self.shared;
+        if advanced {
             s.went_on.store(false, Relaxed);
             self.ended = s.ended.lock().unwrap().take();
         }
@@ -771,7 +804,8 @@ impl Ahead {
 
     /// Takes the unit back now (its state at the end of the program), for a
     /// read of VU1 memory or registers. Packets and the stop are still
-    /// delivered at their own times by [`Ahead::settle`].
+    /// delivered at their own times by [`Ahead::settle`]. A program without
+    /// an end in sight comes back as it is at the machine's clock, running.
     pub(crate) fn force_join(&mut self, vu: &mut Vu, vif1: &mut crate::vif::Vif) {
         if !self.out { return; }
         if self.between {
@@ -783,12 +817,30 @@ impl Ahead {
         // Nothing else arrives meanwhile: the program may run to its end,
         // but no further if the worker does not know what comes then.
         self.shared.has_next.swap(false, AcqRel);
+        let now = self.now.max(vu.cycle) - self.shift;
+        let fence = now + ENDLESS;
+        self.shared.fence.store(fence, Release);
         self.shared.now.store(u64::MAX - LEAD, Relaxed);
         self.answer();
         while self.done.is_none() && self.ended.is_none() {
             std::hint::spin_loop();
+            let at_fence = self.shared.progress.load(Acquire) == fence;
             self.poll();
+            if at_fence && self.done.is_none() && self.ended.is_none() {
+                self.shared.recall.store(now, Release);
+                while self.done.is_none() {
+                    std::hint::spin_loop();
+                    self.poll();
+                }
+                self.shared.recall.store(u64::MAX, Release);
+                self.shared.fence.store(u64::MAX, Release);
+                let mut job = self.done.take().unwrap();
+                if self.shift != 0 { job.vu.shift_clock(self.shift); }
+                self.take_home(job, vu, vif1);
+                return;
+            }
         }
+        self.shared.fence.store(u64::MAX, Release);
         if let Some(e) = self.ended.take() { self.done = Some(self.reclaim(e)); }
         let start = self.done.as_ref().unwrap().vu.pair_start + self.shift;
         let stop = self.join(vu, vif1);
@@ -863,6 +915,11 @@ impl Ahead {
         if n == 0 { return; }
         let end = k.marks.get(n).map_or(k.qw.len(), |m| m.1);
         let head = k.head;
+        if head == 0 && n == k.marks.len() && gif.p1.is_empty() && gif.p1.exchange(&mut k.qw) {
+            k.marks.clear();
+            s.queued.store(0, Release);
+            return;
+        }
         gif.p1.push_slice(&k.qw[head..end]);
         k.head = end;
         k.marks.drain(..n);
@@ -981,6 +1038,22 @@ impl Run {
         at
     }
 
+    /// Runs the program once more, from its start up to the clock `to`,
+    /// where the machine is. Its packets from before are out already.
+    fn return_to(&mut self, s: &Shared, job: &mut Job, to: u64, jit: &mut Cache, gif: &mut GifUnit) {
+        let mut at = self.restart(s, job, to);
+        while at < to && job.vu.running() {
+            at = self.take(s, job, at, false);
+            let end = self.writes.get(self.next).map_or(at + STEP, |(stamp, _)| stamp.min(at + STEP)).min(to);
+            if job.vu.cycle < end {
+                let budget = end - job.vu.cycle;
+                jit.run_generation(&mut job.vu, &mut crate::bus::Vu1Host { gif }, budget, job.generation);
+            }
+            publish(s, gif, self.mute);
+            at = end;
+        }
+    }
+
     /// Goes on with the program `next` from the end of the last one, which
     /// left its access clocks in `touch`.
     fn follow(&mut self, job: &mut Job, touch: &aruanps2_vu::Touch, next: Next) {
@@ -1078,13 +1151,19 @@ fn run(s: &Shared) {
         let stop = loop {
             // The program before ended otherwise than the machine goes on.
             if s.cancel.load(Relaxed) { break VuStop::Budget; }
+            let recall = s.recall.load(Acquire);
+            if recall != u64::MAX {
+                run.return_to(s, &mut job, recall, &mut jit, &mut gif);
+                break VuStop::Budget;
+            }
             // Told after the last write: once it is set, `take` sees them all.
             let sealed = s.sealed.load(Acquire) == job.id;
             at = run.take(s, &mut job, at, std::mem::take(&mut replay));
             let now = s.now.load(Relaxed);
             // With nothing more to come there is nothing to wait for.
             let behind = run.again && !sealed;
-            let limit = if behind { now } else { now.saturating_add(LEAD) };
+            let fence = s.fence.load(Acquire);
+            let limit = if behind { now } else { now.saturating_add(LEAD) }.min(fence);
             if at >= limit {
                 if s.quit.load(Acquire) { return; }
                 std::hint::spin_loop();
@@ -1093,6 +1172,7 @@ fn run(s: &Shared) {
             let step = if sealed { LEAD } else { STEP };
             let mut end = run.writes.get(run.next).map_or(at + step, |(stamp, _)| stamp.min(at + step));
             if behind { end = end.min(now); }
+            end = end.min(fence);
             let stop = if job.vu.cycle < end {
                 let budget = end - job.vu.cycle;
                 jit.run_generation(&mut job.vu, &mut crate::bus::Vu1Host { gif: &mut gif }, budget, job.generation)
@@ -1139,9 +1219,13 @@ fn publish(s: &Shared, gif: &mut GifUnit, mute: u64) {
     let from = marks.get(skip).map_or(gif.p1.len(), |m| m.1);
     let mut k = s.kicks.lock().unwrap();
     let base = k.qw.len();
-    k.marks.extend(marks.drain(..).skip(skip).map(|(start, at, noticed)| (start, base + at - from, noticed)));
-    k.qw.extend_from_slice(&gif.p1.as_slice()[from..]);
-    gif.p1.clear();
+    if skip == 0 && base == 0 && k.marks.is_empty() && gif.p1.exchange(&mut k.qw) {
+        std::mem::swap(marks, &mut k.marks);
+    } else {
+        k.marks.extend(marks.drain(..).skip(skip).map(|(start, at, noticed)| (start, base + at - from, noticed)));
+        k.qw.extend_from_slice(&gif.p1.as_slice()[from..]);
+        gif.p1.clear();
+    }
     s.queued.store(k.marks.len(), Release);
 }
 
@@ -1168,6 +1252,31 @@ mod tests {
         a.force_join(&mut vu, &mut vif);
         assert_eq!(vu.data[16..28], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
         assert!(!a.out && !vif.track);
+    }
+
+    /// A program that never ends, wanted back: it comes home running, at the
+    /// machine's clock.
+    #[test]
+    fn a_forced_join_of_an_endless_program_comes_back() {
+        let mut a = Ahead::open().unwrap();
+        let mut vu = Vu::new(1);
+        let mut vif = crate::vif::Vif::new(1);
+        // iaddiu vi1, vi1, 1; b -2; nop
+        for (at, (u, l)) in vu.micro.chunks_exact_mut(8)
+            .zip([(0x2FFu32, 0x08 << 25 | 1 << 16 | 1 << 11 | 1), (0x2FF, 0x20 << 25 | 0x7FE), (0x2FF, 0x8000_033Cu32)]) {
+            at[..4].copy_from_slice(&u32::to_le_bytes(l));
+            at[4..].copy_from_slice(&u32::to_le_bytes(u));
+        }
+        let mut reference = vu.clone();
+        vu.start(0);
+        reference.start(0);
+        a.checkout(0, &mut vu, 0, &mut vif);
+        a.settle(5000, &mut vu, &mut GifUnit::new(), &mut vif);
+        a.force_join(&mut vu, &mut vif);
+        assert!(!a.out && vu.running());
+        assert!((5000..5200).contains(&vu.cycle), "{}", vu.cycle);
+        while reference.cycle < vu.cycle { reference.run(1, &mut aruanps2_vu::NullHost); }
+        assert_eq!(vu.vi[1], reference.vi[1]);
     }
 
     /// Stores vf02 with the first pair, counts down in vi03, then adds what

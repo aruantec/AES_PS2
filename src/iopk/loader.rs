@@ -179,6 +179,42 @@ fn rom_name(path: &str) -> Option<String> {
 }
 
 impl IopKernel {
+    /// Runner entry for a prebuilt IOP test: load its IRX and start the
+    /// module on a kernel-created IOP thread without an EE loadfile RPC.
+    pub(crate) fn load_and_start_for_runner(
+        &mut self,
+        bytes: &[u8],
+        path: &str,
+        args: &[u8],
+    ) -> Result<(), i32> {
+        let id = self.load_module_bytes(bytes, path, None)?;
+        let i = self.module_ix(id).ok_or(KE_UNKNOWN_MODULE)?;
+        let m = self.k.modules[i].clone();
+        if m.builtin { return Ok(()); }
+        let tid = self.create_thread(
+            0x0200_0000,
+            0,
+            m.entry,
+            MODSTART_STACK,
+            MODSTART_PRIORITY,
+            m.gp,
+        )?;
+        let ti = self.thread_ix(tid).ok_or(KE_UNKNOWN_THID)?;
+        let top = self.k.threads[ti].stack + self.k.threads[ti].stack_size - 16;
+        let (argc, argv, sp) = self.put_args(top, &m.path, args);
+        self.start_thread(ti, argc, argv);
+        let t = &mut self.k.threads[ti];
+        t.ctx.gpr[29] = sp;
+        t.ctx.gpr[30] = sp;
+        t.ctx.gpr[31] = TRAP_MODSTART_RET;
+        t.modstart = id;
+        t.delete_on_exit = true;
+        self.lay_context(ti);
+        self.k.modules[i].state = 1;
+        self.resched();
+        Ok(())
+    }
+
     /// Where function `fno` of library `name` lives now: a module's export,
     /// else the built-in trap.
     pub(crate) fn lib_target(&self, name: &str, fno: u32) -> Option<u32> {
@@ -286,10 +322,13 @@ impl IopKernel {
         id
     }
 
-    /// Reads a module or file by path: `cdrom0:` from the disc; the IOPRP
-    /// image's files by name. Err = kerr code.
+    /// Reads a module or file by path: `cdrom0:` from the disc or a runner
+    /// supplied `host:` file. Err = kerr code.
     pub(crate) fn read_path(&mut self, path: &str, ctx: &mut IopCtx) -> Result<Vec<u8>, i32> {
         let lower = path.trim().to_ascii_lowercase();
+        if lower.starts_with("host:") {
+            return self.host_files.get(&lower).cloned().ok_or(KE_NOFILE);
+        }
         if lower.starts_with("cdrom") {
             let disc = ctx.disc.as_deref_mut().ok_or(KE_NOFILE)?;
             return disc
@@ -470,6 +509,7 @@ impl IopKernel {
         t.ctx.gpr[31] = TRAP_MODSTART_RET;
         t.modstart = id;
         t.delete_on_exit = true;
+        self.lay_context(ti);
         self.k.modules[i].state = 1;
         self.k.loads.push(PendingLoad { module: id, h, fno });
         self.resched();
@@ -649,5 +689,30 @@ impl IopKernel {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod host_file_tests {
+    use super::*;
+
+    #[test]
+    fn mounted_host_paths_are_case_insensitive_for_module_reads() {
+        let mut kernel = IopKernel::new();
+        kernel.mount_host_file("host:tests/sample.irx", vec![1, 2, 3, 4]).unwrap();
+        let mut sif = crate::sif::Sif::default();
+        let mut pads = std::array::from_fn(|_| crate::pad::Pad::default());
+        let mut ctx = IopCtx {
+            ee_ram: &[],
+            sif: &mut sif,
+            rom: &[],
+            rom1: &[],
+            rom2: &[],
+            cdvd: None,
+            disc: None,
+            pads: &mut pads,
+        };
+        assert_eq!(kernel.read_path("HOST:TESTS/SAMPLE.IRX", &mut ctx), Ok(vec![1, 2, 3, 4]));
+        assert_eq!(kernel.read_path("host:missing.irx", &mut ctx), Err(KE_NOFILE));
     }
 }

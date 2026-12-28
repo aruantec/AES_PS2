@@ -49,6 +49,14 @@ pub const IOP_DICR: u32 = 0x1F80_10F4;
 pub const IOP_DPCR2: u32 = 0x1F80_1570;
 pub const IOP_DICR2: u32 = 0x1F80_1574;
 
+const IOP_OHCI_BASE: u32 = 0x1F80_1600;
+const OHCI_HC_REVISION: u32 = IOP_OHCI_BASE;
+const OHCI_HC_COMMAND_STATUS: u32 = IOP_OHCI_BASE + 0x08;
+const OHCI_HCR: u32 = 1;
+const OHCI_HCR_DELAY_CYCLES: u64 = 368;
+const OHCI_RESET_DUE_LO: u32 = 0xFFFF_FF00;
+const OHCI_RESET_DUE_HI: u32 = 0xFFFF_FF04;
+
 /// IOP INTC lines.
 pub const IOP_INT_VBLANK: u32 = 0;
 pub const IOP_INT_SBUS: u32 = 1;
@@ -145,6 +153,17 @@ pub struct IopCtx<'a> {
 /// emulated IOP hardware; an HLE implementation can answer the EE's SIF
 /// traffic (RPC) itself instead.
 pub trait IopSide: Send {
+    /// Takes bytes written to guest stdout/stderr, when the HLE backend
+    /// models those streams. Hardware-backed IOP implementations return no bytes.
+    fn take_stdout(&mut self) -> Vec<u8> { Vec::new() }
+    /// Mounts an in-memory file for the HLE `host:` device.
+    fn mount_host_file(&mut self, _path: &str, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("host files are unavailable on this IOP backend".into())
+    }
+    /// Loads and starts one IOP module for a headless hardware test.
+    fn run_iop_module(&mut self, _bytes: &[u8], _path: &str, _args: &[u8]) -> Result<(), String> {
+        Err("direct IOP module startup is unavailable on this IOP backend".into())
+    }
     #[cfg(feature="observe")]
     fn observed_pc(&self) -> Option<u32> { None }
     /// Runs until the IOP clock reaches `until` (IOP cycles, EE / 8).
@@ -456,6 +475,34 @@ impl IopHw {
             IOP_DICR2 => self.dma.dicr2,
             0x1F80_1578 | 0x1F80_157C => self.dma.extra[((a >> 2) & 1) as usize],
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_read(a),
+            0x1F80_1600..=0x1F80_16FF | 0xBF80_1600..=0xBF80_16FF => {
+                let reg = a & 0x1FFF_FFFF;
+                if a != reg && let Some(value) = self.stub.remove(&a) {
+                    self.stub.insert(reg, value);
+                }
+                if reg == OHCI_HC_REVISION {
+                    return 0x10;
+                }
+                if reg == OHCI_HC_COMMAND_STATUS {
+                    let has_due = self.stub.contains_key(&OHCI_RESET_DUE_LO)
+                        && self.stub.contains_key(&OHCI_RESET_DUE_HI);
+                    let due = self.stub.get(&OHCI_RESET_DUE_LO).copied().unwrap_or(0) as u64
+                        | ((self.stub.get(&OHCI_RESET_DUE_HI).copied().unwrap_or(0) as u64) << 32);
+                    let mut value = self.stub.get(&reg).copied().unwrap_or(0);
+                    if value & OHCI_HCR != 0 && !has_due {
+                        let due = self.now.saturating_add(OHCI_HCR_DELAY_CYCLES);
+                        self.stub.insert(OHCI_RESET_DUE_LO, due as u32);
+                        self.stub.insert(OHCI_RESET_DUE_HI, (due >> 32) as u32);
+                    } else if has_due && self.now >= due {
+                        value &= !OHCI_HCR;
+                        self.stub.insert(reg, value);
+                        self.stub.remove(&OHCI_RESET_DUE_LO);
+                        self.stub.remove(&OHCI_RESET_DUE_HI);
+                    }
+                    return value;
+                }
+                return self.stub.get(&reg).copied().unwrap_or(0);
+            }
             _ => {
                 if let Some((c, r)) = IopDma::ch_of(a) {
                     let ch = &self.dma.ch[c];
@@ -530,6 +577,15 @@ impl IopHw {
             }
             0x1F80_1578 | 0x1F80_157C => self.dma.extra[((a >> 2) & 1) as usize] = v,
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_write(a, v),
+            0x1F80_1600..=0x1F80_16FF | 0xBF80_1600..=0xBF80_16FF => {
+                let reg = a & 0x1FFF_FFFF;
+                if reg == OHCI_HC_COMMAND_STATUS && v & OHCI_HCR != 0 {
+                    let due = self.now.saturating_add(OHCI_HCR_DELAY_CYCLES);
+                    self.stub.insert(OHCI_RESET_DUE_LO, due as u32);
+                    self.stub.insert(OHCI_RESET_DUE_HI, (due >> 32) as u32);
+                }
+                self.stub.insert(reg, v);
+            }
             0x1FC0_0000..=0x1FFF_FFFF => {}
             _ => {
                 if self.dev_write(a, v, 4, ctx) {
@@ -2102,6 +2158,21 @@ mod device_tests {
         };
         hw.dma_run(&mut ctx);
         assert_eq!(hw.dma.ch[IOP_CH_SPU0].chcr & IOP_CHCR_START, 0);
+    }
+
+    #[test]
+    fn ohci_host_reset_self_clears_after_ten_microseconds() {
+        let mut r = Rig::new();
+        r.hw.now = 100;
+        r.with(|v| {
+            assert_eq!(v.read32(0x1F80_1600), 0x10);
+            v.write32(0xBF80_1608, OHCI_HCR);
+            assert_eq!(v.read32(OHCI_HC_COMMAND_STATUS), OHCI_HCR);
+        });
+        r.hw.now = 100 + OHCI_HCR_DELAY_CYCLES - 1;
+        r.with(|v| assert_eq!(v.read32(0xBF80_1608), OHCI_HCR));
+        r.hw.now += 1;
+        r.with(|v| assert_eq!(v.read32(OHCI_HC_COMMAND_STATUS), 0));
     }
 
     #[test]

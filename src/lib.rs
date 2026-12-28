@@ -26,6 +26,7 @@ pub mod elf;
 pub mod gs;
 pub mod memcard;
 pub mod pad;
+pub mod patches;
 pub mod bios;
 pub mod boot;
 pub mod bus;
@@ -42,6 +43,8 @@ mod code;
 mod jit;
 #[cfg(target_arch = "x86_64")]
 mod vujit;
+#[cfg(target_arch = "x86_64")]
+mod pipe;
 pub mod iop_bus;
 pub mod iop_hle;
 pub mod iopk;

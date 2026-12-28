@@ -134,6 +134,16 @@ impl Fpu {
 
         // MADD and MSUB truncate the product independently of the sum.
         let op = i.raw & 63;
+        if matches!(op, 2 | 26 | 28..=31) {
+            // The EE multiplier drops the final guard bit for an exact-power
+            // FS multiplied by an FT with every fraction bit set. Keep this
+            // rare boundary case on the integer helper path.
+            dynasm!(a; vmovd eax,xmm0; and eax,0x007fffff
+                ; jnz >ordinary_product; vmovd eax,xmm0; and eax,0x7f800000
+                ; jz >ordinary_product
+                ; vmovd eax,xmm1; and eax,0x007fffff; cmp eax,0x007fffff
+                ; jne >ordinary_product; jmp =>entry; ordinary_product:);
+        }
         if avx2 {
             match op {
                 0 | 24 => dynasm!(a; vaddss xmm0,xmm0,xmm1),
@@ -320,7 +330,7 @@ mod tests {
                         cpu.fpr[10] = last;
                         cpu.fcr31 = aruanps2_ee::fcr::C | aruanps2_ee::fcr::O | aruanps2_ee::fcr::U;
                         compare_block(&mut cpu, call, &words);
-                        assert_eq!((cpu.gpr[11], cpu.gpr[12]), if taken { (0, 0) } else { (1, 2) });
+                        assert_eq!((cpu.gpr[11], cpu.gpr[12]), if taken { (0, 0) } else { (1, 2) }, "first {first:08x} middle {middle:08x} last {last:08x} taken {taken}");
                     }
                 }
             }

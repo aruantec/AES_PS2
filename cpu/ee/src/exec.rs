@@ -96,7 +96,7 @@ impl Ee {
         hi << 32 | lo
     }
 
-    fn branch(&mut self, cond: bool, target: u32, likely: bool) {
+    fn branch(&mut self, cond: bool, target: u32, likely: bool, _cur: u32, _was_delay: bool) {
         if cond {
             self.r.next_pc = target;
             self.r.in_delay = true;
@@ -110,8 +110,9 @@ impl Ee {
     }
 
     #[inline]
-    fn read_loc<B: EeBus, const N: usize>(&mut self, bus: &mut B, l: Loc) -> [u8; N] {
+    fn read_loc<B: EeBus, const N: usize>(&mut self, bus: &mut B, va: u32, l: Loc) -> [u8; N] {
         match l {
+            Loc::Bus(a) if let Some(v) = self.under(bus, va, a) => v,
             Loc::Bus(a) => match N {
                 4 => crate::from(&bus.read32(a).to_le_bytes()),
                 _ => crate::from(&bus.read64(a).to_le_bytes()),
@@ -121,8 +122,9 @@ impl Ee {
     }
 
     #[inline]
-    fn write_byte<B: EeBus>(&mut self, bus: &mut B, l: Loc, k: u32, v: u8) {
+    fn write_byte<B: EeBus>(&mut self, bus: &mut B, va: u32, l: Loc, k: u32, v: u8) {
         match l {
+            Loc::Bus(a) if !bus.apart().is_empty() && self.past_cache(va) && bus.store_under(a + k, &[v]) => {}
             Loc::Bus(a) => bus.write8(a + k, v),
             Loc::Spr(o) => self.scratchpad[(o + k as usize) & (SCRATCHPAD_SIZE - 1)] = v,
         }
@@ -158,12 +160,12 @@ impl Ee {
             };
         }
         for k in from..=to {
-            self.write_byte(bus, l, k, (v >> (8 * (k - from))) as u8);
+            self.write_byte(bus, va, l, k, (v >> (8 * (k - from))) as u8);
         }
         Ok(())
     }
 
-    pub(crate) fn exec<B: EeBus>(&mut self, bus: &mut B, i: &Inst, cur: u32) -> R<u32> {
+    pub(crate) fn exec<B: EeBus>(&mut self, bus: &mut B, i: &Inst, cur: u32, was_delay: bool) -> R<u32> {
         let rs = i.rs as usize;
         let rt = i.rt as usize;
         let rd = i.rd as usize;
@@ -277,11 +279,10 @@ impl Ee {
                 return Ok(1 + w);
             }
             Mfsa => r.set_gpr64(rd, r.sa as u64),
-            // Assumption: SA holds a bit count; MTSA stores rs as given,
-            // MTSAB / MTSAH store bytes x 8 / halfwords x 16.
-            Mtsa => r.sa = s32,
-            Mtsab => r.sa = ((s32 ^ zimm) & 15) * 8,
-            Mtsah => r.sa = ((s32 ^ zimm) & 7) * 16,
+            // SA is exposed in byte units; QFSRV converts it to bits at use.
+            Mtsa => r.sa = s32 & 15,
+            Mtsab => r.sa = (s32 ^ zimm) & 15,
+            Mtsah => r.sa = ((s32 ^ zimm) & 7) * 2,
 
             // ---- multiply / divide ----
             Mult | Multu | Mult1 | Multu1 | Madd | Maddu | Madd1 | Maddu1 => {
@@ -360,18 +361,18 @@ impl Ee {
                 r.next_pc = s32;
                 r.in_delay = true;
             }
-            Beq => self.branch(s64 == t64, btarget, false),
-            Bne => self.branch(s64 != t64, btarget, false),
-            Blez => self.branch(s64 as i64 <= 0, btarget, false),
-            Bgtz => self.branch(s64 as i64 > 0, btarget, false),
-            Beql => self.branch(s64 == t64, btarget, true),
-            Bnel => self.branch(s64 != t64, btarget, true),
-            Blezl => self.branch(s64 as i64 <= 0, btarget, true),
-            Bgtzl => self.branch(s64 as i64 > 0, btarget, true),
-            Bltz => self.branch((s64 as i64) < 0, btarget, false),
-            Bgez => self.branch(s64 as i64 >= 0, btarget, false),
-            Bltzl => self.branch((s64 as i64) < 0, btarget, true),
-            Bgezl => self.branch(s64 as i64 >= 0, btarget, true),
+            Beq => self.branch(s64 == t64, btarget, false, cur, was_delay),
+            Bne => self.branch(s64 != t64, btarget, false, cur, was_delay),
+            Blez => self.branch(s64 as i64 <= 0, btarget, false, cur, was_delay),
+            Bgtz => self.branch(s64 as i64 > 0, btarget, false, cur, was_delay),
+            Beql => self.branch(s64 == t64, btarget, true, cur, was_delay),
+            Bnel => self.branch(s64 != t64, btarget, true, cur, was_delay),
+            Blezl => self.branch(s64 as i64 <= 0, btarget, true, cur, was_delay),
+            Bgtzl => self.branch(s64 as i64 > 0, btarget, true, cur, was_delay),
+            Bltz => self.branch((s64 as i64) < 0, btarget, false, cur, was_delay),
+            Bgez => self.branch(s64 as i64 >= 0, btarget, false, cur, was_delay),
+            Bltzl => self.branch((s64 as i64) < 0, btarget, true, cur, was_delay),
+            Bgezl => self.branch(s64 as i64 >= 0, btarget, true, cur, was_delay),
             Bltzal | Bgezal | Bltzall | Bgezall => {
                 let c = if matches!(i.op, Bltzal | Bltzall) {
                     (s64 as i64) < 0
@@ -379,7 +380,7 @@ impl Ee {
                     s64 as i64 >= 0
                 };
                 r.set_gpr32(31, cur.wrapping_add(8));
-                self.branch(c, btarget, matches!(i.op, Bltzall | Bgezall));
+                self.branch(c, btarget, matches!(i.op, Bltzall | Bgezall), cur, was_delay);
             }
 
             // ---- loads ----
@@ -417,7 +418,7 @@ impl Ee {
             }
             Lwl | Lwr => {
                 let l = self.unit_loc(va, 4, false)?;
-                let w = u32::from_le_bytes(self.read_loc::<B, 4>(bus, l));
+                let w = u32::from_le_bytes(self.read_loc::<B, 4>(bus, va, l));
                 let b = va & 3;
                 if i.op == Lwl {
                     let sh = (3 - b) * 8;
@@ -435,7 +436,7 @@ impl Ee {
             }
             Ldl | Ldr => {
                 let l = self.unit_loc(va, 8, false)?;
-                let d = u64::from_le_bytes(self.read_loc::<B, 8>(bus, l));
+                let d = u64::from_le_bytes(self.read_loc::<B, 8>(bus, va, l));
                 let b = (va & 7) as u64;
                 let v = if i.op == Ldl {
                     let sh = (7 - b) * 8;
@@ -491,7 +492,7 @@ impl Ee {
                     Mtc0 => self.mtc0(rd, i.raw, t32),
                     Bc0f | Bc0t | Bc0fl | Bc0tl => {
                         let c = bus.cpcond0() == matches!(i.op, Bc0t | Bc0tl);
-                        self.branch(c, btarget, matches!(i.op, Bc0fl | Bc0tl));
+                        self.branch(c, btarget, matches!(i.op, Bc0fl | Bc0tl), cur, was_delay);
                     }
                     Tlbr => self.tlbr(),
                     Tlbwi => self.tlb_write((self.r.cop0[reg::INDEX] & 0x3F) as usize),
@@ -549,7 +550,13 @@ impl Ee {
                     Ctc1 => self.ctc1(rd, t32),
                     Bc1f | Bc1t | Bc1fl | Bc1tl => {
                         let c = (self.r.fcr31 & crate::fcr::C != 0) == matches!(i.op, Bc1t | Bc1tl);
-                        self.branch(c, btarget, matches!(i.op, Bc1fl | Bc1tl));
+                        if c && was_delay && !matches!(i.op, Bc1fl | Bc1tl) {
+                            // EE BC1 chains in a branch delay slot follow the
+                            // next sequential branch; integer branches keep
+                            // their separate hardware-tested behavior.
+                            self.r.pc = cur.wrapping_add(4);
+                        }
+                        self.branch(c, btarget, matches!(i.op, Bc1fl | Bc1tl), cur, was_delay);
                     }
                     Lwc1 => {
                         let v = self.vload::<B, 4>(bus, va)?;
@@ -591,7 +598,7 @@ impl Ee {
                     Ctc2 => bus.ctc2(rd as u32, t32),
                     Bc2f | Bc2t | Bc2fl | Bc2tl => {
                         let c = bus.bc2() == matches!(i.op, Bc2t | Bc2tl);
-                        self.branch(c, btarget, matches!(i.op, Bc2fl | Bc2tl));
+                        self.branch(c, btarget, matches!(i.op, Bc2fl | Bc2tl), cur, was_delay);
                     }
                     Lqc2 => {
                         let v = self.vload::<B, 16>(bus, va & !15)?;

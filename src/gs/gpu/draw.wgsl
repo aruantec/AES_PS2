@@ -45,6 +45,7 @@ fn ld(w: u32, j: u32) -> u32 {
     return atomicLoad(&nat[w]);
 }
 
+//<writes
 fn st(w: u32, j: u32, mask: u32, v: u32) {
     if g_hi {
         let i = w * g_kk + j;
@@ -63,16 +64,19 @@ fn st(w: u32, j: u32, mask: u32, v: u32) {
         }
     }
 }
+//>writes
 
 fn read_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
     let l = locate(psm, bp, bw, x, y);
     return (ld(l.w, j) >> l.sh) & l.mask;
 }
 
+//<writes
 fn write_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32, v: u32, j: u32) {
     let l = locate(psm, bp, bw, x, y);
     st(l.w, j, l.mask << l.sh, (v & l.mask) << l.sh);
 }
+//>writes
 
 // ------------------------------------------------------------ records
 
@@ -308,12 +312,18 @@ fn texel_at(lvl: u32, x: i32, y: i32) -> u32 {
     return fetch(m & 0xFFFFu, m >> 16u, u32(tx), u32(ty), j);
 }
 
-fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
-    let u = u0 >> lvl;
-    let v = v0 >> lvl;
-    if !linear {
-        return texel_at(lvl, u >> 4u, v >> 4u);
-    }
+// The four texels a filter looks at: the first one, the steps to the others
+// and how far, in sixteenths, the sample lies towards them.
+struct Taps {
+    x: i32,
+    y: i32,
+    stepx: i32,
+    stepy: i32,
+    fu: i32,
+    fv: i32,
+}
+
+fn taps_of(u: i32, v: i32) -> Taps {
     // A texture of native texels holds k x k identical copies of each
     // texel: blend native neighbours (step k), weights from the native
     // position, so plane 0 matches the native picture. Upscaled render
@@ -387,57 +397,65 @@ fn filtered(lvl: u32, u0: i32, v0: i32, linear: bool) -> u32 {
         stepx = step;
         stepy = step;
     }
-    let c00 = unpack(texel_at(lvl, x, y));
-    let c10 = unpack(texel_at(lvl, x + stepx, y));
-    let c01 = unpack(texel_at(lvl, x, y + stepy));
-    let c11 = unpack(texel_at(lvl, x + stepx, y + stepy));
+    return Taps(x, y, stepx, stepy, fu, fv);
+}
+
+// One level of a texture: the nearest texel, or four of them weighed.
+fn filtered(lvl: u32, u: i32, v: i32, linear: bool) -> vec4<i32> {
+    var t = Taps(u >> 4u, v >> 4u, 0, 0, 0, 0);
+    if linear { t = taps_of(u, v); }
+    let c00 = unpack(texel_at(lvl, t.x, t.y));
+    // In the middle of a texel there is no other to look at.
+    if (t.fu | t.fv) == 0 { return c00; }
+    let c10 = unpack(texel_at(lvl, t.x + t.stepx, t.y));
+    let c01 = unpack(texel_at(lvl, t.x, t.y + t.stepy));
+    let c11 = unpack(texel_at(lvl, t.x + t.stepx, t.y + t.stepy));
     // A hard alpha boundary must keep the original coverage. Using the
     // nearest tap there also avoids a fringe from invisible texels.
-    if g_hi && (fl & 256u) != 0u && cw(6u) != 0u &&
+    if g_hi && (pw(3u) & 256u) != 0u && cw(6u) != 0u &&
         (c00.w != c01.w || c00.w != c10.w || c00.w != c11.w) {
-        let near = select(select(c00, c10, fu >= 8), select(c01, c11, fu >= 8), fv >= 8);
-        return pack(vec4<u32>(near));
+        return select(select(c00, c10, t.fu >= 8), select(c01, c11, t.fu >= 8), t.fv >= 8);
     }
-    let s = c00 * (16 - fu) * (16 - fv) + c10 * fu * (16 - fv) + c01 * (16 - fu) * fv + c11 * fu * fv;
-    return pack(vec4<u32>(s >> vec4<u32>(8u)));
+    return (c00 * (16 - t.fu) * (16 - t.fv) + c10 * t.fu * (16 - t.fv)
+        + c01 * (16 - t.fu) * t.fv + c11 * t.fu * t.fv) >> vec4<u32>(8u);
 }
 
-fn sample(u: i32, v: i32, lod: i32) -> u32 {
+// The texture at (u, v), in sixteenths of a texel, for a level of detail. All
+// ways to filter come through one place in the code: a driver takes minutes
+// for the pipelines when each of them brings its own copy of all formats.
+fn sample(u: i32, v: i32, lod: i32) -> vec4<i32> {
     let mxl = i32(min(cw(17u), 6u));
     let mmin = cw(19u);
+    // The extra filters are confined to the scaled planes: readbacks, GS
+    // memory and native texture fetches stay exact.
+    let extra = select(0u, pw(3u), g_hi);
+    var level = 0;
+    var linear = true;
+    // How much of the next level.
+    var part = 0;
     if lod <= 0 {
-        // The extra filter is confined to the scaled planes. Keep
-        // readback, GS memory and native texture fetches exact.
-        let smooth_3d = g_hi && (pw(3u) & 64u) != 0u;
-        return filtered(0u, u, v, cw(18u) != 0u || smooth_3d);
+        linear = cw(18u) != 0u || (extra & 64u) != 0u;
+    } else if mmin == 0u || mmin == 6u {
+        linear = (extra & 256u) != 0u;
+    } else if mmin == 2u || mmin == 4u {
+        level = min((lod + 8) >> 4u, mxl);
+        linear = mmin == 4u;
+    } else if mmin == 3u || mmin == 5u {
+        level = min(lod >> 4u, mxl);
+        linear = mmin == 5u;
+        if level < mxl { part = lod & 15; }
     }
-    switch mmin {
-        case 0u, 6u: {
-            return filtered(0u, u, v, g_hi && (pw(3u) & 256u) != 0u);
-        }
-        case 1u, 7u: {
-            return filtered(0u, u, v, true);
-        }
-        case 2u, 4u: {
-            let lvl = min((lod + 8) >> 4u, mxl);
-            return filtered(u32(lvl), u, v, mmin == 4u);
-        }
-        default: {
-            let linear = mmin == 5u;
-            let l0 = min(lod >> 4u, mxl);
-            if l0 >= mxl {
-                return filtered(u32(l0), u, v, linear);
-            }
-            let f = lod & 15;
-            let a = unpack(filtered(u32(l0), u, v, linear));
-            let b = unpack(filtered(u32(l0) + 1u, u, v, linear));
-            return pack(vec4<u32>((a * (16 - f) + b * f) >> vec4<u32>(4u)));
-        }
+    var out = vec4<i32>(0);
+    for (var n = 0; n < 2; n++) {
+        let lvl = u32(level + n);
+        let c = filtered(lvl, u >> lvl, v >> lvl, linear);
+        if part == 0 { return c; }
+        out += c * select(part, 16 - part, n == 0);
     }
+    return out >> vec4<u32>(4u);
 }
 
-fn tfx(tc: u32, f: vec4<i32>) -> vec4<i32> {
-    let t = unpack(tc);
+fn tfx(t: vec4<i32>, f: vec4<i32>) -> vec4<i32> {
     let tcc = cw(6u) != 0u;
     let m = min((t * f) >> vec4<u32>(7u), vec4<i32>(255));
     switch cw(7u) {
@@ -596,6 +614,7 @@ fn visible(x: u32, y: u32, j: u32, z: u32) -> bool {
     return select(zs > zd, zs >= zd, mode == 2u);
 }
 
+//<writes
 fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     if x < i32(cw(29u)) || x > i32(cw(30u)) || y < i32(cw(31u)) || y > i32(cw(32u)) {
         return;
@@ -715,6 +734,7 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     }
     write_pixel(fpsm, fbp, fbw, ux, uy, v, j);
 }
+//>writes
 
 // ----------------------------------------------------------- primitives
 
@@ -1306,6 +1326,7 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
     return select(fold(value) * k, value, k == 1);
 }
 
+//<writes
 // `fill`: the native-pixel fallback (a sample outside the primitive's own
 // scaled extent keeps the native sample's attributes when the 1x pass covers
 // its native pixel). The compute kernels fill; the hardware pass draws the
@@ -1315,6 +1336,7 @@ fn raster(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
         paint(X, Y, native, rect, fill);
     }
 }
+//>writes
 
 // What `covers` found, for `paint`: a triangle's weights at the sample,
 // a rectangle's sample position.
@@ -1372,6 +1394,7 @@ fn covers(pi: u32, X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) ->
     return true;
 }
 
+//<writes
 // The costly half: draws the sample of the primitive `covers` selected.
 fn paint(X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
     let k = i32(g_k);
@@ -1431,6 +1454,7 @@ fn paint(X: u32, Y: u32, native: vec2<u32>, rect: bool, fill: bool) {
     }
     shade(i32(native.x), i32(native.y), X, Y, (Y % g_k) * g_k + X % g_k, h.a, uvl);
 }
+//>writes
 
 // Hardware coverage for batches with proven exclusive pixel ownership.
 // Translate GS integer sample positions to host pixel centers. The
@@ -1536,6 +1560,7 @@ fn setup(hi: bool, k: u32) {
 }
 //>exact
 
+//<writes
 // One workgroup per scaled 8x8 subtile. Each lane owns one output
 // pixel and walks the native tile list in submission order.
 @compute @workgroup_size(64)
@@ -1686,6 +1711,7 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
         }
     }
 }
+//>writes
 
 //<exact
 // CLUT loads (load_clut in tex.rs) into snapshot slots, in order: each
@@ -1878,7 +1904,8 @@ fn fork(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) n
 // Native memory from the plane on its sample grid, before it is read.
 @compute @workgroup_size(64)
 fn reduce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-    let w = gid(id, nw);
+    // Whole memory starts at zero. Partial reads dispatch whole 8 KiB pages.
+    let w = opw(0u) + gid(id, nw);
     if w < 1048576u {
         atomicStore(&nat[w], atomicLoad(&him[w * opw(15u)]));
     }

@@ -56,7 +56,7 @@ const VECTORS: [u32; 10] = [
 ];
 
 impl EeHle for ExcWatch {
-    fn ee_step(&mut self, cpu: &mut EeRegs, _bus: &mut Bus) -> bool {
+    fn ee_step(&mut self, cpu: &mut EeRegs, _bus: &mut Bus, _scratchpad: &mut [u8]) -> bool {
         if self.left > 0 && VECTORS.contains(&cpu.pc) {
             self.left -= 1;
             let c = &cpu.cop0;

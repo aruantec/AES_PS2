@@ -4,9 +4,11 @@ use super::*;
 
 // Permit real firmware code in the two pages reserved for HLE hooks.
 pub(super) const FIRMWARE: u32 = 1 << 12;
+/// VU0 runs no program.
+pub(super) const IDLE: u32 = 1 << 13;
 
 type Asm = VecAssembler<X64Relocation>;
-pub(super) type Run = unsafe extern "win64" fn(*mut u128,*const Entry,*const usize,u32,u32,u32,*const std::sync::atomic::AtomicU64,*mut [u32;4],*const Banks,usize) -> u64;
+pub(super) type Run = unsafe extern "win64" fn(*mut u128,*const Entry,*const usize,u32,u32,u32,*const std::sync::atomic::AtomicU64,*mut Bus,*const Banks,usize) -> u64;
 
 // Additional data banks stable until the next hardware event. Pointers
 // belong to this chain call only. No direct writes into device registers.
@@ -63,6 +65,15 @@ pub(super) fn mode(m:&Access, index:usize) -> i32 {
         | (m.unaligned as i32) << 31
 }
 
+/// A page past the data cache with a line that hides what is in memory: the
+/// interpreter tells them apart.
+fn under(banks:&Banks, pte:u32)->bool {
+    if pte & aruanps2_ee::P_U == 0 { return false; }
+    // SAFETY: the chain driver lent the bus until it returns.
+    let apart=unsafe { (*std::ptr::addr_of!((*banks.bus).dcache)).apart() };
+    apart.contains(&((pte & RAM_MASK) >> 12))
+}
+
 /// The host bytes of a span over two pages, if they are neighbours in RAM
 /// too. Each gets its entry, so the next access sees that without a call.
 fn straddle(banks:&Banks, va:u32, span:u32, store:bool)->*mut u8 {
@@ -76,6 +87,7 @@ fn straddle(banks:&Banks, va:u32, span:u32, store:bool)->*mut u8 {
         let pte=unsafe { *banks.pages.add((at >> 12) as usize) };
         if pte & need != need || pte & 4 != 0 || pte >= RAM_WINDOW_END { return std::ptr::null_mut(); }
         page[k]=((pte & RAM_MASK) >> 12) as usize;
+        if under(banks,pte) { return std::ptr::null_mut(); }
         // SAFETY: one stamp per RAM page.
         if store && unsafe { (*banks.stamps.add(page[k])).load(std::sync::atomic::Ordering::Relaxed) } != 0 {
             return std::ptr::null_mut();
@@ -127,6 +139,7 @@ pub(super) extern "win64" fn special(banks:&Banks, va:u32, mode:u32)->*mut u8 {
         (banks.scratch.wrapping_add((pte & 0x3000) as usize),None)
     } else if pte < RAM_WINDOW_END {
         let page=((pte & RAM_MASK) >> 12) as usize;
+        if under(banks,pte) { reject!(Device); }
         // Protected destinations leave before any side effect. Rust checks
         // code overlap and disarms the page for ordinary stores.
         // SAFETY: one stamp per RAM page.
@@ -175,16 +188,36 @@ fn ipu_bank(banks: &Banks, index: u32) -> *const u32 {
     cell.as_ptr().cast_const()
 }
 
+/// In the result of [`issue`]: an interrupt comes before the first macro.
+const HALTED: u32 = 1 << 31;
+
 /// The block owns the macro code for as long as its link is reachable.
-/// No chain can swap entries or start VU0 while this call is active.
+/// No chain can swap entries while this call is active. Macros wait for the
+/// end of a program.
 unsafe extern "win64" fn issue(banks: &Banks, run: &Macros, left: u32) -> u64 {
     // SAFETY: the driver owns the bus until it returns, including VU0.
     // The optional parallel VU1 job uses separate storage.
-    let vu = unsafe { &mut (*banks.bus).vu0 };
-    vu.advance(banks.deadline - left as u64);
-    let (issued, cost) = run.run(vu, left);
-    banks.stalls.set(banks.stalls.get() + cost - issued);
-    ((cost as u64) << 32) | issued as u64
+    let bus = unsafe { &mut *banks.bus };
+    let now = banks.deadline - left as u64;
+    let mut wait = 0;
+    if bus.vu0.running() {
+        wait = bus.await_vu0(now, now + left as u64) as u32;
+        if bus.kick || bus.vu0.running() {
+            banks.stalls.set(banks.stalls.get() + wait);
+            return (wait as u64) << 32 | if bus.kick { HALTED as u64 } else { 0 };
+        }
+    }
+    bus.vu0.advance(now + wait as u64);
+    let (issued, cost) = run.run(&mut bus.vu0, left - wait);
+    banks.stalls.set(banks.stalls.get() + wait + cost - issued);
+    (((wait + cost) as u64) << 32) | issued as u64
+}
+
+/// A block needs VU0 idle and the last program may be over by now.
+unsafe extern "win64" fn settle(banks: &Banks, left: u32) -> u32 {
+    // SAFETY: as in `issue`.
+    let bus = unsafe { &mut *banks.bus };
+    (bus.follow_vu0(banks.deadline - left as u64) && !bus.kick) as u32
 }
 
 /// CFC2 with VU0 idle: nothing in front of it in its block changes VU0.
@@ -209,6 +242,9 @@ unsafe extern "win64" fn fpu_due(banks: &Banks, first: &[u8; 32], left: u32, nee
     if cpu.block_fpu_available(u32::MAX, elapsed) { return FPU_IDLE; }
     let (_, wait) = cpu.block_fpu_wait(first, elapsed);
     if wait == 0 { return 0; }
+    // Transfers in the block would meet VU0 at other cycles.
+    // SAFETY: the driver owns the bus until it returns.
+    if unsafe { (*banks.bus).vu0.running() } { return u32::MAX; }
     if banks.crossing || wait > left.saturating_sub(need & !(1 << 31)) { return u32::MAX; }
     cpu.retire_fpu_wait();
     banks.stalls.set(banks.stalls.get() + wait);
@@ -324,6 +360,15 @@ pub(super) struct Link<'a> {
     pub fpu:bool,
     pub cop0:bool,
     pub vector:bool,
+    /// Needs VU0 idle at the entry.
+    pub alone:bool,
+    /// Starts a program of VU0.
+    pub starts:bool,
+    /// Has to be over by the next service point.
+    pub within:bool,
+    /// The most cycles its macros cost beyond one for each instruction, if it
+    /// has any inside.
+    pub slack:i32,
     pub inert:bool,
     pub repeat:bool,
     pub loop_base:Option<(usize,u32)>,
@@ -340,6 +385,7 @@ pub(super) struct Link<'a> {
 /// paths, and the table of register uses.
 pub(super) struct Guards<'a> {
     miss:dynasmrt::DynamicLabel,
+    settle:Option<[dynasmrt::DynamicLabel;2]>,
     slow:Vec<(dynasmrt::DynamicLabel,dynasmrt::DynamicLabel,&'a Access,usize)>,
     cross:Vec<([dynasmrt::DynamicLabel;3],&'a Access)>,
     table:Option<(dynasmrt::DynamicLabel,&'a [u8;32])>,
@@ -358,14 +404,14 @@ pub(super) fn emit(&self,a:&mut Asm)->Option<usize> {
 /// Every check a block needs, in front of its first effect. On return R8
 /// holds the operands as the body expects them.
 pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
-    let Self { pc,at,count,access,split,fpu,cop0,vector,loop_base,macros,hilo,uses,divider,cop2,.. }=*self;
+    let Self { pc,at,count,access,split,fpu,cop0,vector,alone,starts,within,slack,loop_base,macros,hilo,uses,divider,cop2,.. }=*self;
     let ok=|p:u32| p&3==0
         && (p>>30!=2 || (p&0x1fff_ffff)<RAM_WINDOW_END);
     if !ok(pc) || split.is_some_and(|(_,p)| !ok(p)) || at.iter().any(|&pa| pa>=RAM_WINDOW_END) { return None; }
     let miss=a.new_dynamic_label();
     // A trailing macro needs one issue slot. The run itself stops at
     // the precise deadline, even when only part of the run will fit.
-    let required = count + i32::from(macros.is_some());
+    let required = count + slack + i32::from(macros.is_some());
     dynasm!(a;cmp edi,required;jb >budget_exit);
     // Cached code can outlive a change of kernel. Check each linked entry
     // before it can execute either part of a joined block.
@@ -373,11 +419,11 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     if hook(pc) || split.is_some_and(|(_, p)| hook(p)) {
         dynasm!(a;test ebp,FIRMWARE as i32;jz =>miss);
     }
-    if macros.is_some() || cop2.is_some() {
-        // Bit 11 requires CU2, idle VU0 and an unextended scheduler slice.
+    if macros.is_some() || cop2.is_some() || within {
+        // Bit 11 requires CU2 and an unextended scheduler slice.
         dynasm!(a;test ebp,2048;jz =>miss);
     }
-    if cop2.is_some_and(crate::bus::cfc2_observes_vu1) {
+    if starts || cop2.is_some_and(crate::bus::cfc2_observes_vu1) {
         let busy = std::mem::offset_of!(Banks,busy) as i32;
         dynasm!(a;mov rax,[rsp+8+BANKS];cmp BYTE [rax+busy],0;jne =>miss);
     }
@@ -388,6 +434,8 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
     if fpu && uses.is_none() {dynasm!(a;test ebp,256;jz =>miss);}
     if cop0 {dynasm!(a;test ebp,1024;jz =>miss);}
     if vector {dynasm!(a;test ebp,512;jz =>miss);}
+    let settle = alone.then(|| [a.new_dynamic_label(), a.new_dynamic_label()]);
+    if let Some([slow,idle]) = settle {dynasm!(a;test ebp,IDLE as i32;jz =>slow;=>idle);}
     if let Some((r,value))=loop_base {
         // The delay slot restores this base. Only collapse trips starting
         // with that same address. Other entries use the one-trip path.
@@ -469,12 +517,12 @@ pub(super) fn guards(&self,a:&mut Asm)->Option<Guards<'a>> {
         dynasm!(a;btr eax,31;jnc >busy;or ebp,256;busy:;sub edi,eax;ready:);
         (table,first)
     });
-    Some(Guards { miss,slow:extended,cross:crossing_spans,table })
+    Some(Guards { miss,settle,slow:extended,cross:crossing_spans,table })
 }
 
 /// Calls the body and leaves its next PC in ESI.
 fn call(&self,a:&mut Asm) {
-    let Self { count,vector,repeat,macros,cop2,access,.. }=*self;
+    let Self { count,vector,slack,repeat,macros,cop2,access,.. }=*self;
     if count == 0 {
         // A pure macro entry already has its start PC in ESI.
         debug_assert!(macros.is_some());
@@ -502,18 +550,35 @@ fn call(&self,a:&mut Asm) {
             dynasm!(a;mov r9d,1);
         }
         if vector {
-            // Ninth driver argument is the VF bank. The shared body
-            // expects this as its fifth Win64 argument.
-            dynasm!(a;mov rax,[rsp+frame+8+DRIVER_HOME+56];mov [rsp+32],rax);
+            // The eighth driver argument is the bus. The shared body
+            // expects this as its fifth Win64 argument, and there the clock
+            // of its first instruction.
+            let (deadline,clock) = (std::mem::offset_of!(Banks,deadline) as i32, std::mem::offset_of!(Bus,block_clock) as i32);
+            dynasm!(a;mov rax,[rsp+frame+8+DRIVER_HOME+56];mov [rsp+32],rax
+                ;mov r11,[rsp+frame+8+BANKS];mov r11,[r11+deadline];mov r10d,edi;sub r11,r10;mov [rax+clock],r11);
         }
         dynasm!(a;call <start;add rsp,frame;mov esi,eax);
+        if slack!=0 {
+            // The block's clock moved by what its macros waited.
+            let (deadline,clock,stalls) = (std::mem::offset_of!(Banks,deadline) as i32,
+                std::mem::offset_of!(Bus,block_clock) as i32, std::mem::offset_of!(Banks,stalls) as i32);
+            dynasm!(a;mov r8,[rsp+8+DRIVER_HOME+56];mov r11,[rsp+8+BANKS]
+                ;mov r10d,[r8+clock];sub r10d,[r11+deadline];add r10d,edi
+                ;sub edi,r10d;add [r11+stalls],r10d);
+        }
     }
 }
 
 /// Pays for the body and goes on at ESI, RAX being what the call returned.
 pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
-    let Self { pc,count,access,successor,partial,likely,inert,repeat,macros,read_only,divider,.. }=*self;
-    let Guards { miss,slow:extended,cross:crossing_spans,table }=guards;
+    let Self { pc,count,access,successor,partial,likely,inert,repeat,macros,read_only,divider,vector,alone,starts,.. }=*self;
+    let settle_helper = settle as *const () as i64;
+    let Guards { miss,settle,slow:extended,cross:crossing_spans,table }=guards;
+    if vector && (!alone || starts) {
+        // An instruction that VU0 is not ready for: the scheduler's.
+        dynasm!(a;bt rax,(32+HELD.trailing_zeros()) as i8;jc >held);
+        if starts {dynasm!(a;and ebp,!(IDLE as i32));}
+    }
     if inert {
         // A taken backedge here fully overwrites its loop-carried inputs.
         // Keep the first trip's results and spend only complete iterations
@@ -554,7 +619,7 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         dynasm!(a;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS]
             ;mov rdx,QWORD ptr;mov r8d,edi;mov rax,QWORD helper
             ;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
-            );
+            ;test eax,eax;js >halted);
         if !self.slot_macro {dynasm!(a;lea esi,[rsi+rax*4]);}
         dynasm!(a;shr rax,32;sub edi,eax;cmp edi,2;jl >budget_exit);
     }
@@ -598,6 +663,18 @@ pub(super) fn leave(&self,a:&mut Asm,guards:Guards) {
         ;mov rax,[r14+rax*8+8];test rax,rax;jz >link_exit;jmp rax);
     }
 
+    if vector && (!alone || starts) {
+        dynasm!(a;held:;shr rax,48;movzx eax,al;dec eax;jz =>miss;sub edi,eax;ret);
+    }
+    if macros.is_some() {
+        dynasm!(a;halted:;shr rax,32;sub edi,eax;ret);
+    }
+    if let Some([slow,idle]) = settle {
+        let helper = settle_helper;
+        dynasm!(a;=>slow;mov [rsp+328],rcx;mov rcx,[rsp+8+BANKS];mov edx,edi
+            ;mov rax,QWORD helper;sub rsp,40;call rax;add rsp,40;mov rcx,[rsp+328]
+            ;test eax,eax;jz =>miss;or ebp,IDLE as i32;jmp =>idle);
+    }
     for (at,m) in crossing_spans { cross(a,at,m); }
     for (slow,ready,m,index) in extended {
         let mode=mode(m,index);

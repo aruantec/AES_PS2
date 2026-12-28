@@ -14,8 +14,8 @@
 
 use aruan_snap::{Reader, Writer};
 
-use crate::gs::gif::{FLG_IMAGE, FLG_PACKED, FLG_REGLIST};
-use crate::gs::regs::{FINISH, LABEL, SIGNAL};
+use crate::gs::gif::{DESC_AD, FLG_IMAGE, FLG_PACKED, FLG_REGLIST};
+use crate::gs::regs::{FINISH, LABEL, SIGNAL, TRXDIR};
 use crate::gs::{Gif, GifEvent, Gs};
 
 pub const GIF_CTRL: u32 = 0x1000_3000;
@@ -81,6 +81,16 @@ impl Qw {
 
     pub fn extend(&mut self, it: impl IntoIterator<Item = [u32; 4]>) {
         self.q.extend(it);
+    }
+
+    /// Hand a complete packet buffer between the VU worker and the GIF.
+    /// Both sides retain reusable storage. A partially read queue must
+    /// preserve its head offset, so it still uses the slice path.
+    #[cfg(target_arch="x86_64")]
+    pub(crate) fn exchange(&mut self, data: &mut Vec<[u32; 4]>) -> bool {
+        if self.head != 0 { return false; }
+        std::mem::swap(&mut self.q, data);
+        true
     }
 
     /// Appends a whole block.
@@ -195,6 +205,9 @@ pub struct GifUnit {
     eop: [bool; 3],
     /// PATH3 IMAGE quadwords since the last slice boundary.
     slice: u32,
+    /// Per path, for [`GifUnit::follow`]: the descriptors of a PACKED tag that
+    /// writes registers by address (0: none does).
+    addressed: [u64; 3],
 }
 
 impl Default for GifUnit {
@@ -225,6 +238,7 @@ impl GifUnit {
             left: [0; 3],
             eop: [false; 3],
             slice: 0,
+            addressed: [0; 3],
         }
     }
 
@@ -248,6 +262,33 @@ impl GifUnit {
             && self.tag[0] & 0x7fff > 0xfff
             && self.tag[0] <= 0xffff && self.tag[1] <= 0xffff && self.tag[1] & 0x3fff != 0
             && self.tag[2] <= 0xff_ffff && self.tag[3] == 0
+    }
+
+    /// A legacy scratchpad DMA read the following draw's header twice.
+    /// The duplicated prefix leaves exactly that many trailing QWs, then
+    /// one final packet of the same size, both starting at SPR offset 0.
+    /// A UV pair was decoded as sixteen PRIM descriptors with reserved
+    /// bits set. Only the stopped kernel's load path may discard it.
+    pub(crate) fn recover_scratch_tail(&mut self, packet_qw: u32) -> bool {
+        let [u, v, z, w] = self.tag;
+        if self.owner != 3 || !self.p1.is_empty() || !self.p3.is_empty()
+            || self.ctrl != 0 || self.mode != 0 || self.ip3
+            || self.parser.in_packet(0) || self.parser.in_packet(1)
+            || self.expect_tag[2] || self.flg[2] != FLG_PACKED || self.nreg[2] != 16
+            || u > 0x3fff || v == 0 || v > 0x3fff || z != 0 || w != 0
+            || !(1..=0x3ff).contains(&packet_qw) || self.left[2] == 0
+            || (u * 16).checked_sub(self.left[2]) != Some(2 * packet_qw - 1)
+            || self.p2.len() != PATH2_QUEUE_QW
+            || !matches!(self.p2.as_slice()[0], [1..=0xffff, 0x1000_0000, 0xe, 0])
+        {
+            return false;
+        }
+        // This DIRECT packet has not started yet. Keep every queue word
+        // and let VIF1 and the DMAC finish it on the next service point.
+        let queued = std::mem::take(&mut self.p2);
+        self.reset();
+        self.p2 = queued;
+        true
     }
 
     /// Runs VU1 ahead of the machine: its packets are held back until
@@ -285,6 +326,11 @@ impl GifUnit {
     pub(crate) fn release(&mut self, now: u64) {
         if self.next_kick().is_none_or(|at| at >= now) { return; }
         let n = self.early_marks.partition_point(|m| m.0 < now);
+        if n == self.early_marks.len() && self.p1.is_empty() && self.early.head == 0 {
+            std::mem::swap(&mut self.p1, &mut self.early);
+            self.early_marks.clear();
+            return;
+        }
         let end = self.early_marks.get(n).map_or(self.early.len(), |m| m.1);
         self.p1.push_slice(&self.early.as_slice()[..end]);
         self.early.drain_front(end);
@@ -342,9 +388,8 @@ impl GifUnit {
 
     /// XGKICK: copies the packet starting at quadword `qaddr` of VU1's
     /// data memory into the PATH1 queue (tags followed to EOP).
-    /// Assumption: the packet is taken at the kick (a VU program that
-    /// rewrites the area before the GIF has read it would see the old
-    /// data go out); a packet longer than the memory is cut there.
+    /// The VU supplies its snapshot at transfer time. A packet longer
+    /// than the memory is cut there.
     pub fn xgkick(&mut self, data: &[u8], qaddr: u16) -> u32 {
         #[cfg(feature="observe")]
         let start = crate::observe::clock();
@@ -518,6 +563,188 @@ impl GifUnit {
             }
         }
         progress
+    }
+
+    /// Follows the tags of path `p` (0-2) through `q` without drawing: the GS's
+    /// registers are on the pipe's thread. Ends before a register write the EE
+    /// can notice (true) and, if `cut`, behind the end of a packet. Returns the
+    /// quadwords passed.
+    pub(crate) fn follow(&mut self, p: usize, q: &[[u32; 4]], cut: bool) -> (usize, bool) {
+        let mut i = 0;
+        while i < q.len() {
+            if self.expect_tag[p] {
+                let t = q[i];
+                i += 1;
+                self.tag = t;
+                self.flg[p] = (t[1] >> 26 & 3).min(FLG_IMAGE);
+                self.nreg[p] = match t[1] >> 28 { 0 => 16, n => n };
+                self.eop[p] = t[0] >> 15 & 1 != 0;
+                let nloop = t[0] & 0x7FFF;
+                self.left[p] = if self.flg[p] == FLG_IMAGE { nloop } else { nloop * self.nreg[p] };
+                self.address(p, t[2] as u64 | (t[3] as u64) << 32);
+                if p == 2 { self.slice = 0; }
+                self.parser.note_packet(p, true);
+                if self.left[p] == 0 { self.tag_done(p); } else { self.expect_tag[p] = false; }
+            } else {
+                let units = if self.flg[p] == FLG_REGLIST { self.left[p].div_ceil(2) } else { self.left[p] };
+                let run = &q[i..i + (units as usize).min(q.len() - i)];
+                let seen = if self.addressed[p] == 0 { None } else { self.noticed(p, run) };
+                let n = seen.unwrap_or(run.len());
+                self.pass(p, n as u32);
+                i += n;
+                if seen.is_some() { return (i, true); }
+            }
+            if cut && self.expect_tag[p] && self.eop[p] { break; }
+        }
+        (i, false)
+    }
+
+    /// The write [`GifUnit::follow`] ended before: its register and value.
+    pub(crate) fn pass_noticed(&mut self, p: usize, q: &[u32; 4]) -> (u8, u64) {
+        self.pass(p, 1);
+        (q[2] as u8, q[0] as u64 | (q[1] as u64) << 32)
+    }
+
+    fn address(&mut self, p: usize, descs: u64) {
+        let by_address = self.flg[p] == FLG_PACKED
+            && (0..self.nreg[p]).any(|r| (descs >> (4 * r)) as u32 & 15 == DESC_AD);
+        self.addressed[p] = if by_address { descs } else { 0 };
+    }
+
+    /// `n` quadwords of data on path `p`.
+    #[inline]
+    fn pass(&mut self, p: usize, n: u32) {
+        if n == 0 { return; }
+        self.left[p] = self.left[p].saturating_sub(if self.flg[p] == FLG_REGLIST { 2 * n } else { n });
+        if self.left[p] == 0 { self.tag_done(p); }
+    }
+
+    #[inline]
+    fn tag_done(&mut self, p: usize) {
+        self.expect_tag[p] = true;
+        if self.eop[p] { self.parser.note_packet(p, false); }
+    }
+
+    /// The first of `run` that writes a register the EE can notice.
+    fn noticed(&self, p: usize, run: &[[u32; 4]]) -> Option<usize> {
+        let seen = |q: &[u32; 4]| matches!(q[2] as u8, SIGNAL | FINISH | LABEL)
+            || q[2] as u8 == TRXDIR && q[0] & 3 == 1;
+        let (descs, n) = (self.addressed[p], self.nreg[p]);
+        if n == 1 { return run.iter().position(seen); }
+        let at = (n - self.left[p] % n) % n;
+        run.iter().zip((0..n).cycle().skip(at as usize))
+            .position(|(q, r)| (descs >> (4 * r)) as u32 & 15 == DESC_AD && seen(q))
+    }
+
+    /// As [`GifUnit::service`], with the data going to the pipe's thread. A
+    /// transfer to the EE ends it: the machine fetches that first.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn route(&mut self, gs: &mut Gs, pipe: &mut crate::pipe::Pipe, now: u64) -> bool {
+        let mut progress = false;
+        while self.ctrl & CTRL_PSE == 0 && !gs.stalled() && !pipe.readback {
+            if self.owner == 0 {
+                self.owner = if !self.p2.is_empty() {
+                    2
+                } else if !self.p3.is_empty() && (self.parser.in_packet(2) || !self.p3_masked()) {
+                    self.ip3 = false;
+                    3
+                } else {
+                    break;
+                };
+            }
+            let p = self.owner as usize - 1;
+            let mut queue = std::mem::take(self.source(self.owner));
+            // Intermittent PATH3 gives way inside its data.
+            let slices = p == 2 && self.mode & MODE_IMT != 0;
+            let data = !self.expect_tag[p];
+            let q = if slices { &queue.as_slice()[..queue.len().min(1)] } else { queue.as_slice() };
+            let (mut n, seen) = self.follow(p, q, true);
+            if seen {
+                let (reg, value) = self.pass_noticed(p, &q[n]);
+                n += 1;
+                if reg == TRXDIR { pipe.readback = true; } else { gs.write_reg(reg, value); }
+            }
+            pipe.packet(p, now, &q[..n]);
+            queue.drain_front(n);
+            *self.source(p as u8 + 1) = queue;
+            if n == 0 { break; }
+            progress = true;
+            if !self.parser.in_packet(p) { self.owner = 0; }
+            if slices && data && self.flg[2] == FLG_IMAGE {
+                self.slice += 1;
+                if self.slice >= IMT_SLICE_QW {
+                    self.slice = 0;
+                    if !self.expect_tag[2] && !self.p2.is_empty() {
+                        self.ip3 = true;
+                        self.owner = 0;
+                    }
+                }
+            }
+        }
+        progress
+    }
+
+    /// XGKICKs held back.
+    pub(crate) fn held(&self) -> usize { self.early_marks.len() }
+
+    /// Moves the clocks of the XGKICKs held back from number `from` on.
+    pub(crate) fn restamp(&mut self, from: usize, clock: impl Fn(u64) -> u64) {
+        for m in &mut self.early_marks[from..] { m.0 = clock(m.0); }
+    }
+
+    /// The writes the EE can notice in the packets kicked before `now`.
+    pub(crate) fn early_noticed(&self, now: u64) -> Vec<(u8, u64)> {
+        let mut out = Vec::new();
+        for (i, m) in self.early_marks.iter().enumerate().take_while(|(_, m)| m.0 < now) {
+            if !m.2 { continue; }
+            let end = self.early_marks.get(i + 1).map_or(self.early.len(), |n| n.1);
+            let mut q = &self.early.as_slice()[m.1..end];
+            let mut tags = GifUnit::new();
+            while !q.is_empty() {
+                let (n, seen) = tags.follow(0, q, false);
+                if !seen { break; }
+                out.push(tags.pass_noticed(0, &q[n]));
+                q = &q[n + 1..];
+            }
+        }
+        out
+    }
+
+    /// The unit for the pipe's thread, which takes the paths where they are;
+    /// this one goes on following them, with what is still queued.
+    pub(crate) fn lend(&mut self) -> GifUnit {
+        let mut there = GifUnit::new();
+        std::mem::swap(&mut there.parser, &mut self.parser);
+        for p in 0..3 {
+            self.parser.note_packet(p, p != 0 && there.parser.in_packet(p));
+            self.address(p, there.parser.descriptors(p));
+        }
+        there.tag = self.tag;
+        there.owner = self.owner;
+        (there.expect_tag, there.flg, there.nreg) = (self.expect_tag, self.flg, self.nreg);
+        (there.left, there.eop) = (self.left, self.eop);
+        if self.owner == 1 { self.owner = 0; }
+        there
+    }
+
+    /// Takes the paths back from `there`, with everything it still held.
+    pub(crate) fn take_back(&mut self, there: &mut GifUnit) {
+        std::mem::swap(&mut self.parser, &mut there.parser);
+        (self.expect_tag, self.flg, self.nreg) = (there.expect_tag, there.flg, there.nreg);
+        (self.left, self.eop) = (there.left, there.eop);
+        if there.owner == 1 { self.owner = 1; }
+        for (mine, theirs) in [(&mut self.p1, &mut there.p1), (&mut self.p2, &mut there.p2), (&mut self.p3, &mut there.p3)] {
+            if theirs.is_empty() { continue; }
+            theirs.push_slice(mine.as_slice());
+            std::mem::swap(mine, theirs);
+            theirs.clear();
+        }
+    }
+
+    /// Data of path `p` (1 or 2) that already has the GIF.
+    pub(crate) fn give(&mut self, p: usize, q: &[[u32; 4]]) {
+        if self.owner != 1 && self.owner as usize != p + 1 { self.owner = 0; }
+        self.source(p as u8 + 1).push_slice(q);
     }
 
     pub fn stat(&self) -> u32 {

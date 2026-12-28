@@ -40,7 +40,7 @@ pub struct Layout {
 }
 
 /// Fold interlaced field reads into the vertical sample spacing once.
-pub(super) fn scan_display(display: u64, smode2: u64) -> Display {
+pub(crate) fn scan_display(display: u64, smode2: u64) -> Display {
     let mut d = Display::from(display);
     d.magv = (d.magv + 1) * field_factor(smode2) - 1;
     d
@@ -49,7 +49,7 @@ pub(super) fn scan_display(display: u64, smode2: u64) -> Display {
 /// DISPLAY positions are in clocks and lines. DW, DH and magnification
 /// fields encode one less than the span or stride. Ignore inactive
 /// registers even when they retain the previous frame's geometry.
-pub(super) fn layout(pm: Pmode, smode1: u64, first: Display, second: Display) -> Layout {
+pub(crate) fn layout(pm: Pmode, smode1: u64, first: Display, second: Display) -> Layout {
     let (a, b) = match (pm.en1, pm.en2) {
         (true, true) => (first, second),
         (true, false) => (first, first),

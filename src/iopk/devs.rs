@@ -168,7 +168,11 @@ impl IopKernel {
             return;
         }
         let left = j.sectors - j.done;
-        let direct = !j.ee && j.skip == 0 && j.want == j.sectors * j.bs;
+        // Channel 3 moves words: a file read may name any address, and the
+        // drive's data would land up to three bytes below it (Cars
+        // Race-O-Rama reads a track's file in such pieces, lost three bytes
+        // of a table and ran off the end of memory).
+        let direct = !j.ee && j.skip == 0 && j.want == j.sectors * j.bs && j.dst & 3 == 0;
         let (n, buf) = if direct {
             (left, j.dst + j.done * j.bs)
         } else {
@@ -230,7 +234,7 @@ impl IopKernel {
                         // read is pending, before the completion interrupt.
                         blocks.push((progress, (hi as u128 - skip as u128).to_le_bytes().to_vec()));
                     }
-                    self.emit_now(blocks, None, false);
+                    self.emit_read(blocks, dst, dst + want);
                 } else {
                     self.wbytes(at, &data);
                 }

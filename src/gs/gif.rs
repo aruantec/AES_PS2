@@ -111,6 +111,14 @@ impl Gif {
         self.paths[path].in_packet
     }
 
+    /// The descriptors of the last tag of `path`.
+    pub(crate) fn descriptors(&self, path: usize) -> u64 { self.paths[path].regs }
+
+    /// Sets [`Gif::in_packet`] for a path whose tags somebody else follows.
+    pub(crate) fn note_packet(&mut self, path: usize, inside: bool) {
+        self.paths[path].in_packet = inside;
+    }
+
     /// Feeds one quadword of `path` (0..=2 for PATH1..PATH3).
     pub fn qword(&mut self, path: usize, q: [u32; 4], gs: &mut Gs) -> GifEvent {
         #[cfg(feature = "observe")]

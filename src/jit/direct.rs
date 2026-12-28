@@ -13,9 +13,10 @@ use crate::bus::{EeRam, RAM_SIZE};
 pub(super) const PAGES: usize = 1 << 20;
 
 /// What entries depend on besides the page: the translation table, the
-/// segments the mode may use, and where the memories are.
+/// segments the mode may use, where the memories are, and which lines the
+/// data cache hides (`crate::dcache`).
 #[derive(Clone, Copy, PartialEq, Default)]
-pub(super) struct Key { pub map: u64, pub segments: u8, pub ram: usize, pub scratch: usize }
+pub(super) struct Key { pub map: u64, pub segments: u8, pub ram: usize, pub scratch: usize, pub apart: u64 }
 
 pub(super) struct Set {
     table: Box<[usize]>,
@@ -107,7 +108,7 @@ mod tests {
     fn entries_go_when_their_reason_goes() {
         let b = crate::bus::Bus::new();
         let mut d = Direct::new();
-        let key = Key { map: 1, segments: 0xff, ram: 2, scratch: 3 };
+        let key = Key { map: 1, segments: 0xff, ram: 2, scratch: 3, apart: 0 };
         let host = |n: usize| (n * 4096) as *mut u8;
         let at = |s: &Set, va: u32, store: bool| s.table[(va >> 12) as usize + if store { PAGES } else { 0 }];
         let s = d.enter(&b.ram, key);

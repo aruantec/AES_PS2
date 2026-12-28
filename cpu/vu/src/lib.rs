@@ -109,7 +109,7 @@ pub trait VuHost {
     /// VU0 data reads of quadwords 0x400-0x43F: VU1's registers.
     fn vu1_read(&mut self, qaddr: u16) -> [u32; 4];
     fn vu1_write(&mut self, qaddr: u16, v: [u32; 4]);
-    /// XGKICK with the clock its pair began issuing at, before any stall
+    /// XGKICK with the clock its transfer pair began issuing at, before any stall
     /// ([`Vu::pair_start`]): a run with budget end E issues the pair iff
     /// that clock is below E.
     /// Returns the quadwords the packet took when the host knows them.
@@ -126,25 +126,47 @@ pub struct Touch {
     pub written: [u64; 1024],
 }
 
-/// Which of the clocks are not before `since` (all below 2^63).
+/// A bit per quadword modified at or after the checkpoint. Dispatch once
+/// for the full bank, so the vector loop can keep the cutoff in a register.
 #[cfg(target_arch="x86_64")]
-#[inline]
-fn at_least(clocks: &[u64; 16], since: u64) -> u16 {
+fn written_since(clocks: &[u64; 1024], since: u64) -> [u64; 16] {
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "avx512f")]
+    fn wide(clocks: &[u64; 1024], since: u64) -> [u64; 16] {
+        let cutoff = _mm512_set1_epi64(since as i64);
+        let mut masks = [0; 16];
+        for (out, group) in masks.iter_mut().zip(clocks.as_chunks::<64>().0) {
+            let bytes = group.as_chunks::<8>().0;
+            *out = u64::from_le_bytes(std::array::from_fn(|i| {
+                // SAFETY: exactly eight clocks, no alignment requirement.
+                let v = unsafe { _mm512_loadu_si512(bytes[i].as_ptr().cast()) };
+                _mm512_cmpge_epu64_mask(v, cutoff)
+            }));
+        }
+        masks
+    }
     #[target_feature(enable = "avx2")]
-    fn wide(clocks: &[u64; 16], since: u64) -> u16 {
-        use std::arch::x86_64::*;
+    fn packed(clocks: &[u64; 1024], since: u64) -> [u64; 16] {
         let before = _mm256_set1_epi64x(since as i64 - 1);
-        clocks.as_chunks::<4>().0.iter().enumerate().fold(0, |m, (i, c)| {
-            // SAFETY: four clocks.
-            let c = unsafe { _mm256_loadu_si256(c.as_ptr().cast()) };
-            m | (_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(c, before))) as u16) << (4 * i)
-        })
+        let mut masks = [0; 16];
+        for (out, group) in masks.iter_mut().zip(clocks.as_chunks::<64>().0) {
+            for (i, c) in group.as_chunks::<4>().0.iter().enumerate() {
+                // SAFETY: four clocks. All clocks are below 2^63.
+                let v = unsafe { _mm256_loadu_si256(c.as_ptr().cast()) };
+                let bits = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(v, before)));
+                *out |= (bits as u64) << (4 * i);
+            }
+        }
+        masks
     }
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2.
-        return unsafe { wide(clocks, since) };
+    // SAFETY: both implementations are guarded by their feature check.
+    if std::is_x86_feature_detected!("avx512f") { return unsafe { wide(clocks, since) }; }
+    if std::is_x86_feature_detected!("avx2") { return unsafe { packed(clocks, since) }; }
+    let mut masks = [0; 16];
+    for (q, &at) in clocks.iter().enumerate() {
+        masks[q / 64] |= ((at >= since) as u64) << (q % 64);
     }
-    clocks.iter().enumerate().fold(0, |m, (i, &c)| m | ((c >= since) as u16) << i)
+    masks
 }
 
 impl Touch {
@@ -351,6 +373,8 @@ pub struct Vu {
     /// by every interpreted pair; compiled code sets it for pairs that kick
     /// the GIF or can end the program. Not part of a saved state.
     pub pair_start: u64,
+    // Address latched by VU1, waiting for the following pair's stores.
+    pending_kick: Option<u16>,
     running: bool,
     ending: bool,
     branch: Option<u32>,
@@ -908,13 +932,12 @@ impl Vu {
             spare.data[bytes.clone()].copy_from_slice(&self.data[bytes]);
         };
         landed.for_each(&mut copy);
-        for (n, clocks) in touch.written.as_chunks::<16>().0.iter().enumerate() {
-            let mut left = at_least(clocks, since) as u32;
+        for (n, mut left) in written_since(&touch.written, since).into_iter().enumerate() {
             while left != 0 {
                 let first = left.trailing_zeros();
                 let count = (left >> first).trailing_ones();
-                left &= left + (1 << first);
-                let q = n * 16 + first as usize;
+                left &= left.wrapping_add(1 << first);
+                let q = n * 64 + first as usize;
                 copy(q..q + count as usize);
             }
         }
@@ -926,13 +949,23 @@ impl Vu {
         let data = std::mem::take(&mut self.data);
         let micro = std::mem::take(&mut self.micro);
         let decoded = std::mem::take(&mut self.decoded);
+        // The flag log and pending events have their own allocations.
+        // Reuse the checkpoint's storage even on short back-to-back runs.
+        spare.late.clone_from(&self.late);
+        spare.flag_q.clone_from(&self.flag_q);
+        let late = self.late.take();
+        let pending = std::mem::take(&mut self.flag_q);
         *spare = Self {
+            late: spare.late.take(),
+            flag_q: std::mem::take(&mut spare.flag_q),
             data: std::mem::take(&mut spare.data),
             micro: std::mem::take(&mut spare.micro),
             decoded: std::mem::take(&mut spare.decoded),
             ..self.clone()
         };
         (self.data,self.micro,self.decoded) = (data,micro,decoded);
+        self.late = late;
+        self.flag_q = pending;
     }
 
     #[cfg(target_arch="x86_64")]
@@ -976,6 +1009,7 @@ impl Vu {
             m_sync: false,
             cycle: 0,
             pair_start: 0,
+            pending_kick: None,
             touch: None,
             running: false,
             ending: false,
@@ -999,6 +1033,7 @@ impl Vu {
     /// cycle); [`Vu::new`] starts with them zeroed. The clock keeps
     /// counting.
     pub fn reset(&mut self) {
+        self.pending_kick = None;
         self.vf = [[0; 4]; 32];
         self.vf[0][3] = float::ONE;
         self.vi = [0; 16];
@@ -1039,6 +1074,7 @@ impl Vu {
 
     /// Starts micro mode at `tpc` (in instruction pairs).
     pub fn start(&mut self, tpc: u32) {
+        self.pending_kick = None;
         self.absorb();
         self.lqi_reg = 0;
         self.tpc = tpc & self.pair_mask();
@@ -1070,6 +1106,14 @@ impl Vu {
         self.cycle += by;
         self.pair_start += by;
         self.settled += by;
+    }
+
+    /// Puts the clock at `to`, with everything in flight landed.
+    pub fn rebase(&mut self, to: u64) {
+        self.drain();
+        (self.cycle, self.pair_start, self.settled) = (to, to, to);
+        self.lqi_reg = 0;
+        self.clips.known = 0;
     }
 
     /// Stops micro mode at once (FBRST force break), pipeline drained.
@@ -1149,6 +1193,7 @@ impl Vu {
     /// The native compiler uses the same repr(Rust) layout as this crate.
     pub const READY_OFFSET: usize = std::mem::offset_of!(Vu,vf_ready);
     pub const PAIR_START_OFFSET: usize = std::mem::offset_of!(Vu,pair_start);
+    pub const RUNNING_OFFSET: usize = std::mem::offset_of!(Vu,running);
     pub const TOUCH_OFFSET: usize = std::mem::offset_of!(Vu,touch);
 
     #[inline]
@@ -1440,12 +1485,19 @@ impl Vu {
         }
         let out = if matches!(up, Upper::Nop) { UpOut::NONE } else { self.upper_compute(&up) };
         let mut target = None;
+        let previous_kick = self.pending_kick.take();
         if ibit {
             self.i = lw;
         } else if !EMPTY && !matches!(lo, Lower::Nop) {
             target = self.exec_lower(lo, issue, pc, &out, host);
         }
         self.commit_upper(&out, issue);
+        if let Some(addr) = previous_kick {
+            self.send_kick(addr, host);
+        }
+        if self.kick_pending() && (self.ending || (uw & D_BIT != 0 && self.de) || (uw & T_BIT != 0 && self.te)) {
+            self.finish_kick(host);
+        }
         self.cycle += 1;
         let next = self.branch.take().unwrap_or(pc + 1) & mask;
         if let Some(t) = target {
@@ -1627,7 +1679,7 @@ impl Vu {
     #[inline(always)]
     fn upper_compute(&self, up: &Upper) -> UpOut {
         #[cfg(target_arch="x86_64")]
-        if self.packed_math {
+        if self.packed_math && !matches!(up, Upper::Arith { op: Fmac::Add, src: Src::I, .. }) {
             if let Upper::Arith { op, src, acc, dest, fd, fs, ft } = *up {
                 if op.flags() && dest != 0 {
                     let a = self.vf[fs as usize];
@@ -1687,6 +1739,9 @@ impl Vu {
                         Src::I => self.i,
                     };
                     let r = match op {
+                        Fmac::Add if matches!(src, Src::I) => {
+                            float::add_immediate(a[f], bv)
+                        }
                         Fmac::Add => float::add(a[f], bv),
                         Fmac::Sub => float::sub(a[f], bv),
                         Fmac::Mul => float::mul(a[f], bv),
@@ -2125,13 +2180,7 @@ impl Vu {
             Lower::Xgkick { is } => {
                 // Assumption: XGKICK on VU0 (no GIF path) does nothing.
                 if self.unit == 1 {
-                    let a = (vi(self, is) as u32 & self.qw_mask()) as u16;
-                    let n = host.xgkick_at(&self.data, a, self.pair_start);
-                    if let Some(t) = &mut self.touch {
-                        for k in 0..n {
-                            t.read[((a as u32 + k) & 1023) as usize] = self.pair_start;
-                        }
-                    }
+                    self.queue_kick(vi(self, is) as u16);
                 }
             }
             Lower::Efu { op, fs, fsf } => {
@@ -2143,6 +2192,31 @@ impl Vu {
             }
         }
         None
+    }
+
+    /// Model the PATH1 transfer as one snapshot after the next issue.
+    /// The last quadword may still be under construction at XGKICK.
+    pub fn queue_kick(&mut self, addr: u16) {
+        debug_assert!(self.unit == 1 && self.pending_kick.is_none());
+        self.pending_kick = Some(addr & 1023);
+    }
+
+    pub fn kick_pending(&self) -> bool { self.pending_kick.is_some() }
+
+    /// A stop in the kick pair leaves no subsequent pair to issue.
+    pub fn finish_kick(&mut self, host: &mut impl VuHost) {
+        if let Some(addr) = self.pending_kick.take() {
+            self.send_kick(addr, host);
+        }
+    }
+
+    fn send_kick(&mut self, addr: u16, host: &mut impl VuHost) {
+        let n = host.xgkick_at(&self.data, addr, self.pair_start);
+        if let Some(t) = &mut self.touch {
+            for k in 0..n {
+                t.read[((addr as u32 + k) & 1023) as usize] = self.pair_start;
+            }
+        }
     }
 
     fn start_fdiv(&mut self, d: float::Div, due: u64) {
@@ -2279,10 +2353,16 @@ impl Vu {
         let (mac, status, clip, q, _) = self.drained_view();
         match reg {
             0..=15 => self.vi[reg as usize] as u32,
+            // VI19 is the VU implementation ID register and is read-only.
+            19 => 0x2E30,
+            // VI24 is a read-only control alias with a fixed lane pattern.
+            24 => 0x0C0C,
             16 => status as u32,
             17 => mac as u32,
             18 => clip,
-            20 => self.r,
+            // CFC2 exposes R's writable fraction; the unit's internal
+            // arithmetic keeps the implicit 1.0 exponent separately.
+            20 => self.r & 0x7F_FFFF,
             21 => self.i,
             22 => q,
             26 => self.tpc,
@@ -2346,14 +2426,14 @@ impl Vu {
 
     // ---- savestate ------------------------------------------------------
 
-    const STATE_VERSION: u8 = 2;
+    const STATE_VERSION: u8 = 3;
 
     /// Saves registers, memories and the whole pipeline state.
     pub fn save(&self, w: &mut Writer) {
         if self.behind != 0 { return self.landed().save(w); }
-        // Only an in-flight pointer update needs the extended layout.
+        // Keep the existing layout unless a transfer is in flight.
         let pending = self.running && self.lqi_reg != 0 && self.lqi_clock == self.cycle;
-        w.u8(if pending { Self::STATE_VERSION } else { 1 });
+        w.u8(if self.kick_pending() { Self::STATE_VERSION } else if pending { 2 } else { 1 });
         w.u8(self.unit);
         for r in &self.vf {
             for &x in r {
@@ -2380,6 +2460,10 @@ impl Vu {
         w.bool(self.ending);
         w.bool(self.branch.is_some());
         w.u32(self.branch.unwrap_or(0));
+        if let Some(addr) = self.pending_kick {
+            w.u16(addr);
+            w.bool(pending);
+        }
         if pending {
             w.u8(self.lqi_reg);
             w.u16(self.lqi_base);
@@ -2456,7 +2540,15 @@ impl Vu {
         let b = r.u32()?;
         self.branch = has_branch.then_some(b);
         self.lqi_reg = 0;
-        if version >= 2 {
+        self.pending_kick = None;
+        if version >= 3 {
+            let addr = r.u16()?;
+            if self.unit != 1 || !self.running || addr >= 1024 {
+                return Err("invalid VU transfer".into());
+            }
+            self.pending_kick = Some(addr);
+        }
+        if version == 2 || (version >= 3 && r.bool()?) {
             self.lqi_clock = self.cycle;
             self.lqi_reg = r.u8()?;
             self.lqi_base = r.u16()?;

@@ -14,17 +14,17 @@ fn debugger_install_is_confined_to_the_known_us_call_site() {
     p.ee.set_gpr32(31, 0x0046_3038);
     p.ee.set_gpr32(4, 13);
     p.ee.set_gpr32(5, 0x8046_2f60);
-    Kernel::wr32(&mut p.bus, sp, 0x0029_7da8);
+    Kernel::wr32(&mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] }, sp, 0x0029_7da8);
     k.boot_args = vec![r"cdrom0:\OTHER.ELF;1".into()];
-    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    k.syscall(14, &mut p.ee.r, &mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] });
     assert_eq!(p.ee.gpr32(29), sp);
     assert_eq!(p.ee.gpr32(2), 0);
     k.boot_args[0] = r"cdrom0:\SLUS_200.24;1".into();
     p.ee.set_gpr32(31, 0x0046_3040);
-    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    k.syscall(14, &mut p.ee.r, &mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] });
     assert_eq!(p.ee.gpr32(29), sp);
     p.ee.set_gpr32(31, 0x0046_3038);
-    k.syscall(14, &mut p.ee.r, &mut p.bus);
+    k.syscall(14, &mut p.ee.r, &mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] });
     assert_eq!(p.ee.gpr32(29), sp + 16);
     assert_eq!(p.ee.gpr32(2), 1);
     assert_eq!(p.ee.pc, 0x0029_7da8);
@@ -47,8 +47,8 @@ fn debugger_install_matches_relocated_pal_calls_only_with_a_valid_frame() {
         ] {
             p.ee.set_gpr32(29, sp);
             p.ee.set_gpr32(31, ra);
-            Kernel::wr32(&mut p.bus, sp, caller);
-            k.syscall(14, &mut p.ee.r, &mut p.bus);
+            Kernel::wr32(&mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] }, sp, caller);
+            k.syscall(14, &mut p.ee.r, &mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] });
             assert_eq!(p.ee.gpr32(29), if valid { sp + 16 } else { sp }, "{id}");
             if valid {
                 assert_eq!(p.ee.gpr32(2), 1);
@@ -401,6 +401,66 @@ fn kernel_calls_use_the_ee_clock_once_and_respect_user_handlers() {
 }
 
 #[test]
+fn only_a_saved_scratchpad_gif_timeout_resumes_the_stopped_thread() {
+    use crate::dmac::*;
+    use crate::machine::gif::PATH2_QUEUE_QW;
+    for (v, delay) in [(0, false), (0x400, true), (0x400, false)] {
+        let mut p = Ps2::new();
+        let mut k = Kernel::new();
+        k.start_main(&mut p.ee, 0x100000, 0, Vec::new());
+        p.ee.cop0[reg::EPC] = 0x100080;
+        p.ee.cop0[reg::CAUSE] = cause::BP << 2;
+        k.exception(&mut p.ee.r, &mut Game { bus: &mut p.bus, spr: &mut p.ee.scratchpad[..] });
+        p.set_hle(Box::new(k));
+        let b = &mut p.bus;
+        b.dmac.write(D_CTRL, CTRL_DMAE);
+        b.dmac.write(CH_BASE[CH_GIF] + MADR, 0x8000_0060);
+        b.dmac.write(CH_BASE[CH_VIF1] + QWC, 8);
+        b.dmac.write(CH_BASE[CH_VIF1] + CHCR, CHCR_DIR | CHCR_STR | CHCR_TTE | MOD_CHAIN << 2);
+        b.vif1.code = 0x5000_0005;
+        let direct = [0x800F, 0x1000_0000, 0xE, 0];
+        b.gif.p3.push_back([0x780, v, 0, 0]);
+        b.gif.p3.push_slice(&[[0; 4]; 11]);
+        b.gif.service(&mut b.gs);
+        b.gif.p2.push_back(direct);
+        b.gif.p2.push_slice(&[[0; 4]; PATH2_QUEUE_QW - 1]);
+        if delay { p.ee.cop0[reg::CAUSE] |= cause::BD; }
+        let saved = p.save_state();
+        p.load_state(&saved).unwrap();
+        assert_eq!(p.bus.gif.p2.as_slice()[0], direct);
+        assert!(p.bus.dmac.ch[CH_VIF1].running());
+        if v == 0 || delay {
+            assert_eq!(p.ee.pc, K_HALT);
+            assert_eq!(p.bus.gif.owner, 3);
+        } else {
+            assert_eq!(p.ee.pc, 0x100084);
+            assert_eq!(p.bus.gif.owner, 0);
+            assert_eq!(p.ee.cop0[reg::STATUS], STATUS_GAME);
+        }
+    }
+}
+
+#[test]
+fn ee_surplus_signals_are_consumed_by_separate_waits() {
+    let mut k = Kernel::new();
+    let mut bus = Bus::new();
+    let mut cpu = Ee::new();
+    k.semas[4] = Some(Sema { count: 0, max: 1, ..Default::default() });
+    cpu.set_gpr32(4, 4);
+    for num in [0x42, -0x43] {
+        k.syscall(num, &mut cpu, &mut Game { bus: &mut bus, spr: &mut [0; 16384] });
+    }
+    let s = k.semas[4].as_ref().unwrap();
+    assert_eq!((s.count, s.max), (2, 1));
+    for num in [0x44, 0x44] {
+        k.syscall(num, &mut cpu, &mut Game { bus: &mut bus, spr: &mut [0; 16384] });
+        assert_eq!(cpu.gpr32(2), 4);
+    }
+    k.syscall(0x45, &mut cpu, &mut Game { bus: &mut bus, spr: &mut [0; 16384] });
+    assert_eq!(cpu.gpr32(2), u32::MAX);
+}
+
+#[test]
 fn semaphores_block_and_wake_with_preemption() {
     // Thread T (priority 10): log 2, SignalSema, log 4, exit.
     let mut t = Asm::new();
@@ -515,9 +575,9 @@ fn thread_services_answer_like_the_console() {
         (0x33, 1, 0, -1, &[]),
         (0x34, 1, 0, -1, &[]),
         (0x33, 2, 0, -1, &[]),
-        (0x37, 1, 0, -1, &[]),
+        (0x37, 1, 0, ME, &[]),
         (0x37, 2, 0, -1, &[]),
-        (0x39, 1, 0, -1, &[]),
+        (0x39, 1, 0, ME, &[]),
         (0x25, 1, 0, -1, &[]),
         (0x2D, 1, 0, ME, &[]),
         (0x29, 1, 128, -1, &[]),
@@ -649,7 +709,7 @@ fn a_sif_packet_is_taken_when_the_game_sends_it() {
         for (i, v) in [0x10_0010, 0x1000, size, 0].into_iter().enumerate() {
             bus.write32(0x10_1000 + 4 * i as u32, v);
         }
-        assert_ne!(k.sif_set_dma(bus, 0x10_1000, 1), 0);
+        assert_ne!(k.sif_set_dma(&mut Game { bus, spr: &mut [0; 16384] }, 0x10_1000, 1), 0);
     };
     send(&mut k, &mut bus, 1, 0x60);
     send(&mut k, &mut bus, 2, 0x60);
@@ -1342,8 +1402,9 @@ fn a_yield_matches_the_general_system_call_path() {
             }
         }
         let (mut kr, mut cr) = (k.clone(), cpu.clone());
-        assert!(k.ee_step(&mut cpu, &mut bus));
-        kr.exception(&mut cr, &mut bus_ref);
+        let (mut spr, mut spr_ref) = ([0; 0x4000], [0; 0x4000]);
+        assert!(k.ee_step(&mut cpu, &mut bus, &mut spr));
+        kr.exception(&mut cr, &mut Game { bus: &mut bus_ref, spr: &mut spr_ref });
         let what = format!("call {num:#x} irq {in_irq} installed {installed}");
         assert_eq!(cpu.gpr, cr.gpr, "{what}");
         assert_eq!((cpu.hi, cpu.lo, cpu.sa, cpu.fpr, cpu.acc, cpu.fcr31), (cr.hi, cr.lo, cr.sa, cr.fpr, cr.acc, cr.fcr31), "{what}");
@@ -1438,4 +1499,32 @@ fn idling_in_one_go_equals_idling_step_by_step() {
     assert!(times.len() >= 4, "{times:x?}");
     assert_eq!(times, slow_times);
     assert!(fast == slow);
+}
+
+/// The kernel works in the caller's address space, and a game may have its
+/// stack in the scratchpad: lists and results of calls lie there as well as
+/// in memory (Jak and Daxter sends its first level's requests from there).
+#[test]
+fn calls_reach_the_scratchpad() {
+    let mut bus = Bus::new();
+    let mut spr = vec![0u8; 16384];
+    let mut k = Kernel::new();
+    let mut cpu = Ee::new();
+    // A transfer list on the stack, its data beside it.
+    for (at, v) in [(0x100, 0x7000_0200), (0x104, 0x1000), (0x108, 16), (0x200, 0xcafe)] {
+        spr[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+    }
+    let game = &mut Game { bus: &mut bus, spr: &mut spr };
+    assert_ne!(k.sif_set_dma(game, 0x7000_0100, 1), 0);
+    let tag = [game.rd32(K_SIF1_RING), game.rd32(K_SIF1_RING + 4), game.rd32(K_SIF1_RING + 8) & 0xff_ffff];
+    assert_eq!((tag[0] & 0xffff, tag[2]), (1, 0x1000));
+    let sent = if tag[1] >> 31 != 0 { 0x7000_0000 | tag[1] & 0x3ff0 } else { tag[1] };
+    assert_eq!(game.rd32(sent), 0xcafe);
+    // ReferSemaStatus writes its answer there.
+    k.semas[4] = Some(Sema { count: 3, max: 7, ..Default::default() });
+    cpu.set_gpr32(4, 4);
+    cpu.set_gpr32(5, 0x7000_0300);
+    k.syscall(0x47, &mut cpu, game);
+    assert_eq!((game.rd32(0x7000_0300), game.rd32(0x7000_0304)), (3, 7));
+    assert_eq!(bus.read32(0x300), 0, "not in memory at the offset");
 }

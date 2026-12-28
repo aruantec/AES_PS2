@@ -267,10 +267,15 @@ pub(crate) fn fileio_request(fno: u32, data: &[u8]) -> (Option<FileCompletion>, 
         // unrelated data. Only the short protocol has a fix-up pointer.
         2 if data.len() >= 24 => return (Some(FileCompletion { sema, addr }), &data[12..24]),
         4 if data.len() >= 24 => 12,
-        // devctl (23, the iomanX device control call): the one iomanX
-        // number measured to carry the completion header (FFX's "hdd0:"
-        // probe); the call's own arguments follow it.
-        23 => 12,
+        // A short write with its inline bytes is shorter than this.
+        3 if data.len() >= 44 => 12,
+        0..=4 | 0xff => return (None, data),
+        // Every other call has its own arguments after the header, whether
+        // we know the call or not: its caller waits for the completion, and
+        // without one for good (measured: getstat, 12, in Shinobido; devctl,
+        // 23, in FFX). The short protocol passes a path or a descriptor
+        // there, which never looks like semaphore, address and length.
+        _ if data.len() >= 12 => 12,
         _ => return (None, data),
     };
     (Some(FileCompletion { sema, addr }), &data[skip..])

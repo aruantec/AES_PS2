@@ -39,18 +39,20 @@ pub trait EeHle: Send {
     /// Called before every EE instruction; `true` = handled (see the
     /// module docs). Keep the common path cheap: compare `cpu.pc` with
     /// the few addresses you hook and return `false` otherwise.
-    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus) -> bool;
+    fn ee_step(&mut self, cpu: &mut EeRegs, bus: &mut Bus, scratchpad: &mut [u8]) -> bool;
     /// Cycles guaranteed free of hooks within the current code page.
     fn block_budget(&self, _cpu: &EeRegs) -> u64 { 0 }
     /// How many of the next steps before the clock `end` only let time pass
     /// (an idle address), and the cycles each takes on top of its own one.
     fn idle_steps(&self, _cpu: &EeRegs, _end: u64) -> (u64, u32) { (0, 0) }
     /// Start of each vertical blank (after the machine raised VBON).
-    fn vblank(&mut self, _bus: &mut Bus) {}
+    fn vblank(&mut self, _bus: &mut Bus, _scratchpad: &mut [u8]) {}
     fn save(&self, _w: &mut Writer) {}
     fn load(&mut self, _r: &mut Reader) -> Result<(), String> {
         Ok(())
     }
+    /// One-time compatibility repairs that need the restored machine.
+    fn after_load(&mut self, _cpu: &mut EeRegs, _bus: &mut Bus) {}
     fn clone_box(&self) -> Box<dyn EeHle>;
     /// Lines for `Ps2::debug_report` (recent syscalls, ...).
     fn report(&self) -> String {
@@ -63,7 +65,7 @@ pub trait EeHle: Send {
 pub struct NoHle;
 
 impl EeHle for NoHle {
-    fn ee_step(&mut self, _cpu: &mut EeRegs, _bus: &mut Bus) -> bool {
+    fn ee_step(&mut self, _cpu: &mut EeRegs, _bus: &mut Bus, _scratchpad: &mut [u8]) -> bool {
         false
     }
     fn clone_box(&self) -> Box<dyn EeHle> {

@@ -147,7 +147,7 @@ impl Arena {
             link:0, slab: index, offset: AssemblyOffset(start), _lease: slab.lease.clone() })
     }
 
-    #[inline]
+    #[inline(always)]
     fn address(&self, native: &Native) -> Option<*const u8> {
         // SAFETY: `offset` lies in this slab.
         Some(unsafe { self.slabs[native.slab].code.as_ref()?.base().add(native.offset.0) })
@@ -160,7 +160,68 @@ enum Timed {
     Cop2(u8),
     Cop0 { rd: usize, word: u32 },
 }
-type Code = unsafe extern "win64" fn(*mut u128, usize, *const *mut u8, u32, *mut [u32; 4],u32) -> u64;
+type Code = unsafe extern "win64" fn(*mut u128, usize, *const *mut u8, u32, *mut Bus, u32) -> u64;
+
+/// Where compiled code finds VU0 in the bus: its VF registers and whether it
+/// runs a program.
+const VF: i32 = (std::mem::offset_of!(Bus, vu0) + std::mem::offset_of!(aruanps2_vu::Vu, vf)) as i32;
+const RUNNING: i32 = (std::mem::offset_of!(Bus, vu0) + aruanps2_vu::Vu::RUNNING_OFFSET) as i32;
+/// In a body's result: it left before an instruction that VU0 is not ready for.
+const HELD: u32 = 0x2000_0000;
+
+/// Instruction `at` of a block meets VU0 while that runs a program, or starts
+/// one, or moves a control register. The program runs up to the instruction's
+/// clock first. 0 if the instruction has to wait, or an interrupt comes first.
+unsafe extern "win64" fn meet(bus: *mut Bus, at: u32, word: u32, gpr: *mut u128) -> u32 {
+    use aruanps2_ee::EeBus;
+    // SAFETY: the caller of the block lent both and touches neither until it
+    // returns.
+    let b = unsafe { &mut *bus };
+    let now = b.block_clock + at as u64;
+    let over = b.follow_vu0(now);
+    if b.kick || !over && waits_for_vu0(word) { return 0; }
+    let (rt, rd) = ((word >> 16 & 31) as usize, word >> 11 & 31);
+    match word >> 21 & 31 {
+        _ if word >> 26 != 0x12 => {}
+        2 => {
+            b.now = now;
+            let v = b.cfc2(rd) as i32 as i64 as u64;
+            // SAFETY: one of the 32 registers.
+            if rt != 0 { unsafe { gpr.add(rt).cast::<u64>().write(v) } }
+        }
+        6 => {
+            b.now = now;
+            // SAFETY: as above.
+            b.ctc2(rd, unsafe { *gpr.add(rt) } as u32);
+        }
+        16.. => {
+            b.now = now;
+            b.cop2_op(word);
+        }
+        _ => {}
+    }
+    1
+}
+
+/// A [`Batch`] of a block, whose first macro is instruction `first`.
+unsafe extern "win64" fn pass(bus: *mut Bus, run: *const Macros, first: u32) {
+    // SAFETY: as in `meet`; the block owns the macros.
+    let (b, run) = unsafe { (&mut *bus, &*run) };
+    let from = b.block_clock + first as u64;
+    if b.vu0.cycle > from {
+        // The last program ended in a stall that is not over yet. VU0 stands
+        // still until the EE's clock has come that far, not ahead of it.
+        for (n, op) in run.ops.iter().enumerate().filter(|(n, _)| run.own >> n & 1 != 0) {
+            b.vu0.advance(b.block_clock + first as u64 + n as u64);
+            b.block_clock += b.vu0.issue_macro(op) as u64 - 1;
+        }
+        return;
+    }
+    b.vu0.advance(from);
+    let (issued, cost) = run.run(&mut b.vu0, i32::MAX as u32);
+    // What follows in the block is that much later.
+    b.block_clock += (cost - issued) as u64;
+}
 
 /// A device read native code may take once at block entry: side-effect
 /// free, and stable until the next service point or EE device write
@@ -258,8 +319,18 @@ struct Block {
     cop0: bool,
     fpu_first: [u8; 32],
     vu: bool,
-    /// First operation needing VU0 caught up to its issue cycle, or stopped.
-    interlock: Option<u32>,
+    /// The first instruction that meets VU0, if the block can only do that
+    /// while no program runs.
+    alone: Option<u32>,
+    /// Starts a program.
+    starts: bool,
+    /// Has to be over by the next service point: it reads or writes VU0's
+    /// control registers, or takes a time that is not known before.
+    within: bool,
+    /// Its code has their addresses. How many cycles they can cost beyond one
+    /// for each instruction.
+    batches: Vec<Batch>,
+    slack: u8,
     /// Where a device access ended it lately, and how often.
     cuts: (u32, u8),
     /// Ends in a store to a device, which only the dispatcher makes.
@@ -275,7 +346,54 @@ impl Block {
     // Link::guards charges one slot for the first trailing macro.
     fn link_min(&self) -> u8 {
         let scalar = self.words.len() / 4 - self.upper.len();
-        (scalar + usize::from(!self.upper.is_empty())) as u8
+        (scalar + usize::from(!self.upper.is_empty())) as u8 + self.slack
+    }
+}
+
+/// Macros inside a block. Games alternate them with instructions for the other
+/// pipeline, which VU0 does not notice. So they go there in one call, in front
+/// of the first instruction that would, with a VNOP in the place of each of
+/// the others. VU0 is idle at the block's entry, and nothing in it can leave
+/// while macros are due.
+struct Batch {
+    first: usize,
+    /// The instruction it goes in front of, or the block's end.
+    stop: usize,
+    /// VF registers.
+    reads: u32,
+    writes: u32,
+    raw: Vec<u32>,
+    /// Which of them are the block's own, by bit.
+    own: u64,
+    run: Box<Macros>,
+}
+const VNOP: u32 = 0x4A00_02FF;
+
+impl Batch {
+    /// Does it have to be over before `i`?
+    fn before(&self, i: &Inst) -> bool {
+        let used = |r: u8| 1 << r & !1 & (self.reads | self.writes) != 0;
+        let written = |r: u8| 1 << r & !1 & self.writes != 0;
+        match i.op {
+            Op::Qmfc2 => written(i.rd),
+            Op::Sqc2 => written(i.rt),
+            Op::Qmtc2 => used(i.rd),
+            Op::Lqc2 => used(i.rt),
+            op => meets(op) || likely(op),
+        }
+    }
+
+    /// Compiles it. The most cycles it takes beyond one for each instruction:
+    /// what it waits for its own results, which does not depend on values, and
+    /// at first for those of others.
+    fn close(&mut self, arena: &mut Arena) -> Option<u32> {
+        use aruanps2_vu::{Lower, Macro};
+        let ops = self.raw.iter().map(|&w| aruanps2_vu::decode_macro(w)).collect::<Option<Vec<_>>>()?;
+        let divides = ops.iter().any(|m| matches!(m, Macro::Lower(Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. } | Lower::Waitq)));
+        let first = if divides { aruanps2_vu::RSQRT_LATENCY } else { aruanps2_vu::FMAC_LATENCY } as u32;
+        let (issued, cost) = aruanps2_vu::Vu::new(0).issue_run(&ops, u32::MAX);
+        self.run = Box::new(Macros { ops, own: self.own, native: arena.macros.compile(&self.raw) });
+        Some(cost - issued + first)
     }
 }
 
@@ -283,6 +401,8 @@ impl Block {
 #[derive(Default)]
 struct Macros {
     ops: Vec<aruanps2_vu::Macro>,
+    /// See [`Batch::own`].
+    own: u64,
     /// Compiled in the background, when the compiler knows every operation.
     native: Option<Arc<crate::vujit::MacroCode>>,
 }
@@ -529,6 +649,8 @@ impl Cache {
     #[cfg(test)]
     #[inline]
     pub fn run_window(&mut self, cpu: &mut Ee, b: &mut Bus, end: u64, horizon: &mut u64) -> bool {
+        // As the scheduler does at the start of a slice.
+        b.kick = false;
         self.run_window_job(cpu, b, end, horizon, None).0
     }
 
@@ -671,18 +793,18 @@ impl Cache {
                     self.map=map;
                     b.ram.invalidate_all();
                 }
-                if self.arena.driver.is_none() {
+                let Some(driver) = self.arena.driver.as_ref() else {
                     self.arena.driver=chain::driver(&mut self.arena);
                     if self.arena.driver.is_none(){self.arena.links_lost=true;}
                     continue;
-                }
+                };
                 if ran_total == 0 && budget == 0 {
                     let mut limit=*horizon-cpu.cycles;
                     if let Some(h)=&b.hle {limit=limit.min(h.block_budget(cpu));}
                     budget=cpu.block_budget(b.intc.int0(),b.dmac.int1(),limit);
                 }
                 if budget<2 {break;}
-                let Some(ptr)=self.arena.address(self.arena.driver.as_ref().unwrap()) else {break};
+                let Some(ptr)=self.arena.address(driver) else {break};
                 // VU1 beside the chain: one job for the rest of the slice,
                 // owned by the worker until the window is joined.
                 if !*busy && let Some(w) = worker.take() {
@@ -695,15 +817,16 @@ impl Cache {
                 let mut hilo = *cpu.native_hilo_clocks();
                 let (pages,mask)=cpu.native_mapping();
                 let ram=b.ram.jit_ptr();
+                let stamps=b.ram.stamps();
                 let direct=std::ptr::from_mut(self.direct.enter(&b.ram,direct::Key {
-                    map, segments:mask, ram:ram as usize, scratch:cpu.scratchpad.as_ptr() as usize }));
+                    map, segments:mask, ram:ram as usize, scratch:cpu.scratchpad.as_ptr() as usize, apart:b.dcache.turn() }));
                 let pages=pages.as_ptr();
                 // SAFETY: just made from a reference.
                 let table=unsafe { (*direct).table() };
                 let extra=chain::Banks {
                     #[cfg(feature = "observe")]
                     exit: std::cell::Cell::new(crate::observe::ChainExit::Poll),
-                    direct, pages, segments:mask, ram, stamps:b.ram.stamps(),
+                    direct, pages, segments:mask, ram, stamps,
                     hilo: &raw mut hilo,
                     scratch:cpu.scratchpad.as_mut_ptr(),
                     trace:b.trace.is_some() || (*horizon > end && (*busy || b.vu1.running())),
@@ -724,11 +847,13 @@ impl Cache {
                     deadline:cpu.cycles + (ran_total + stalls + budget) as u64,
                     stalls:std::cell::Cell::new(0),
                 };
+                let idle=!b.vu0.running();
                 let vector=cpu.cop0[aruanps2_ee::reg::STATUS] & aruanps2_ee::status::CU2 != 0
-                    && !b.vu0.running();
+                    && (idle || !*busy);
                 let mode=mask as u32 | ((cpu.block_fpu_available(u32::MAX,ran_total+stalls) as u32)<<8) | ((vector as u32)<<9)
                     | ((cpu.native_cop0_usable() as u32)<<10)
                     | (((vector && *horizon == end) as u32)<<11)
+                    | if idle { chain::IDLE } else { 0 }
                     | if b.hle.is_none() { chain::FIRMWARE } else { 0 };
                 // SAFETY: The first cache way owns all live link targets.
                 // No entry, slab, or mapping can move during native execution.
@@ -736,7 +861,7 @@ impl Cache {
                 // modifying state. A miss returns at the unexecuted instruction.
                 let packed=unsafe {
                     let enter:chain::Run=std::mem::transmute(ptr);
-                    enter(regs,self.entries.as_ptr(),table,pc,budget,mode,b.ram.stamps(),b.vu0.vf.as_mut_ptr(),&extra,self.entries[slot].link)
+                    enter(regs,self.entries.as_ptr(),table,pc,budget,mode,stamps,extra.bus,&extra,self.entries[slot].link)
                 };
                 *cpu.native_hilo_clocks() = hilo;
                 let left=(packed>>32) as u32;
@@ -759,10 +884,11 @@ impl Cache {
                     last_va=pc ^ 4096;
                     ran_total+=ran;
                     budget=left;
-                    if budget<2 {break;}
+                    if budget<2 || b.kick {break;}
                     attempt=false;
                     continue;
                 }
+                if b.kick {break;}
             }
             attempt=true;
             let e = &mut self.entries[slot];
@@ -789,22 +915,32 @@ impl Cache {
                     // The scheduler would take one interpreted step here and
                     // open a new window. Take it (and a branch's delay slot)
                     // now: same operation, clock and event checks, without
-                    // leaving. VU0, a VU1 job or a window past the service
-                    // point need the scheduler.
-                    if *busy || b.vu0.running() || *horizon > end { break; }
+                    // leaving. A VU1 job, a window past the service point or
+                    // a wait for VU0 need the scheduler.
+                    if *busy || *horizon > end { break; }
+                    // A delay slot on the next page is not known yet.
+                    let tail = match bytes.get(4..8) {
+                        Some(t) if pc & 4095 < 4092 => u32::from_le_bytes(t.try_into().unwrap()),
+                        _ => WAITS,
+                    };
                     if ran_total != 0 {
                         b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
                         cpu.retire_timed_block(ran_total, ran_total + stalls, pc);
                         ran_total = 0;
                         stalls = 0;
                     }
-                    for _ in 0..2 {
+                    for word in [w, tail] {
                         if cpu.cycles >= end || b.kick { return true; }
+                        if b.vu0.running() {
+                            // VU0 is where the access finds it, see `step_ee`.
+                            if !b.follow_vu0(cpu.cycles) && waits_for_vu0(word) { return false; }
+                            if b.kick { return true; }
+                        }
                         observe!(EeStep { pc:cpu.pc, cycle:cpu.cycles });
                         cpu.step(b);
-                        if !cpu.in_delay || b.vu0.running() { break; }
+                        if !cpu.in_delay { break; }
                     }
-                    if cpu.cycles >= end || b.kick || cpu.in_delay || b.vu0.running() { return true; }
+                    if cpu.cycles >= end || b.kick || cpu.in_delay { return true; }
                     pc = cpu.pc;
                     last_va = pc ^ 4096;
                     budget = 0;
@@ -910,13 +1046,19 @@ impl Cache {
                 _ => 0,
             };
             let count = (block.words.len() / 4 - block.upper.len()) as u32;
-            // While VU0 runs a program native code goes as far as the first
-            // transfer. Even without an interlock the interpreter must let
-            // VU0 run up to the transfer before touching the register bank.
-            if let Some(at) = block.interlock && b.vu0.running() {
-                if at == 0 { break; }
-                if cut_at.is_none_or(|(p, n)| p != pc || n > at) { cut_at = Some((pc, at)); }
+            // Transfers let VU0's program run up to their own cycle. A block
+            // that needs it over goes as far as the first of them, if the
+            // program is not through by now.
+            if let Some(at) = block.alone && b.vu0.running() {
+                let over = !*busy && b.follow_vu0(cpu.cycles + (ran_total + stalls) as u64);
+                if b.kick { break; }
+                if !over {
+                    if at == 0 { break; }
+                    if cut_at.is_none_or(|(p, n)| p != pc || n > at) { cut_at = Some((pc, at)); }
+                }
             }
+            // A program can touch VU1, which a job out has.
+            if *busy && (block.starts || block.vu && b.vu0.running()) { break 'blocks; }
             if block.cop0 && !cpu.native_cop0_usable() {
                 break 'blocks;
             }
@@ -955,6 +1097,7 @@ impl Cache {
                         break;
                     }
                     let Some(last) = span_end(cpu, va, pa, m) else { break 'blocks };
+                    if under_cache(cpu, b, va, pa, m.span as u32) { break 'blocks; }
                     if pa & (m.size as u32 - 1)!=0
                         || off as usize + m.span as usize > b.ram.len()
                         || (m.store && [off >> 12, last >> 12].iter().any(|&p| p == other_page ||
@@ -1013,11 +1156,13 @@ impl Cache {
             // VU0 macro run). Only without timed operations or iterations,
             // never across a service point, and only if the whole stall fits
             // before the next event; it is charged once the consumer issued.
+            // VU0 would see its transfers at other cycles, too.
             if wait > 0 && (*horizon > end || block.timed.is_some() || block.repeat || block.stream
+                || block.starts || block.vu && b.vu0.running()
                 || wait > budget.saturating_sub(count + block.upper.len() as u32)) { break; }
             // A pipeline stall could change which service point the
             // instruction crosses. Leave it on the ordinary clock.
-            if *horizon > end && (matches!(block.timed, Some((_, Timed::Divider(_) | Timed::HiLo {..} | Timed::Cop2(_)))) || !block.upper.is_empty()) {
+            if *horizon > end && (matches!(block.timed, Some((_, Timed::Divider(_) | Timed::HiLo {..} | Timed::Cop2(_)))) || !block.upper.is_empty() || block.within) {
                 let left = end.saturating_sub(cpu.cycles + (ran_total + stalls) as u64);
                 if left == 0 { break; }
                 *horizon = end;
@@ -1028,8 +1173,15 @@ impl Cache {
             // byte check also invalidates every prefix on code changes.
             let forced = cut_at.filter(|&(at, _)| at == pc).map(|(_, n)| n);
             let limit = forced.map_or(budget, |n| budget.min(n));
-            let (block, count) = if limit < count + (!block.upper.is_empty()) as u32 {
+            // Nothing in a batch can stop at a deadline, or start later than
+            // its place in the block says. A prefix has none, and ends with
+            // its first macros.
+            let plain = wait > 0 && !block.batches.is_empty();
+            let (block, count) = if limit < count + (!block.upper.is_empty()) as u32 + block.slack as u32 || plain {
                 if limit == 0 || (limit == 1 && forced.is_none()) { break 'blocks; }
+                let words = (block.words.len() / 4) as u32;
+                let whole = limit >= words;
+                let limit = limit.min(words);
                 let budget = block.continuation.map_or(limit, |(n,_)| limit.min(n as u32));
                 let index = budget as usize - 1;
                 if block.prefixes.len() <= index {
@@ -1045,17 +1197,18 @@ impl Cache {
                     && !block.prefixes[..index].iter().any(|p| p.native.is_some());
                 let prefix = &mut block.prefixes[index];
                 if prefix.hits < 64 {
-                    prefix.hits = if forced.is_some() || first { 64 } else { prefix.hits + 1 };
+                    prefix.hits = if forced.is_some() || whole || first { 64 } else { prefix.hits + 1 };
                     if prefix.hits == 64 {
                         // compile drops a branch lacking its delay slot.
-                        prefix.native = measured(&mut self.stats,&mut self.arena,pc, a, &bytes[..budget as usize * 4], Target::Prefix).map(Box::new);
+                        prefix.native = measured(&mut self.stats,&mut self.arena,pc, a, &block.words[..budget as usize * 4], Target::Prefix).map(Box::new);
                     }
                 }
                 // A previously compiled shorter prefix is also safe:
                 // the parent guard covers it and it ends before the deadline.
                 let Some(short) = block.prefixes[..=index].iter().rev()
                     .find_map(|p| p.native.as_deref()) else { break 'blocks };
-                (short, (short.words.len() / 4) as u32)
+                if short.alone.is_some() && b.vu0.running() { break 'blocks; }
+                (short, (short.words.len() / 4 - short.upper.len()) as u32)
             } else { (&*block, count) };
             // Each sampled register needs its own stable slot until the
             // native call returns. Only the last instruction can write a
@@ -1122,7 +1275,7 @@ impl Cache {
                                 break 'operands;
                             }
                             if after != count || m.span != m.size as u16 || block.stream
-                                || !block.upper.is_empty() || block.timed.is_some() {
+                                || !block.upper.is_empty() || block.timed.is_some() || !block.batches.is_empty() {
                                 break 'device None;
                             }
                             device_store = Some((pa,m.size));
@@ -1154,6 +1307,7 @@ impl Cache {
                     offset
                 } else {
                     let Some(last) = span_end(cpu, va, pa, m) else { break 'blocks };
+                    if under_cache(cpu, b, va, pa, m.span as u32) { break 'blocks; }
                     last
                 };
                 // A write into the code page could replace a later instruction.
@@ -1210,10 +1364,11 @@ impl Cache {
                 break 'blocks;
             }
             // Win64 ABI on both hosts: RCX=GPR, RDX=zero, R8=direct base or validated address list, R9D=iterations.
-            // Stack arguments are VU0 vectors and a sampled coprocessor value.
+            // Stack arguments are the bus and a sampled coprocessor value.
             let loops = if device_store.is_none() && block.repeat && block.loop_base.is_none_or(|(r,v)| cpu.gpr32(r) == v) {
                 budget / count
             } else { stream_runs };
+            let mut clock = b.block_clock;
             let packed = if count == 0 {
                 // Vector-only blocks start immediately at the current PC.
                 pc as u64
@@ -1233,9 +1388,8 @@ impl Cache {
                             budget -= wait;
                             stalls += wait;
                         }
-                        // Control registers stay stable within the
-                        // current service slice. No CTC2 in native code.
-                        // VPU-STAT / FBRST show VU1 and its kick queue: a
+                        // VPU-STAT / FBRST stay stable within the current
+                        // service slice. They show VU1 and its kick queue: a
                         // VU1 job on the worker owns both (join first).
                         Timed::Cop2(rd) => {
                             if *busy && crate::bus::cfc2_observes_vu1(rd as u32) { break 'blocks; }
@@ -1250,11 +1404,13 @@ impl Cache {
                 // VU1 beside this native call: one job per window, started at
                 // the first block that runs native code (the worker owns
                 // `bus.vu1` / `bus.gif` until the window is joined).
-                if device_store.is_none() && !*busy && let Some(w) = worker.take() {
+                if device_store.is_none() && !block.starts && !*busy && let Some(w) = worker.take() {
                     if !b.vu0.running() && cpu.cycles + (ran_total + stalls) as u64 + 512 <= end {
                         *busy = w.begin_ee(&mut b.vu1, &mut b.gif, end, b.micro_gen[1]);
                     }
                 }
+                clock = cpu.cycles + (ran_total + stalls) as u64;
+                b.block_clock = clock;
                 // SAFETY: the block's code guard passed and its arena lease is
                 // held; the worker never touches the EE state passed here.
                 let call: Code = unsafe { std::mem::transmute(ptr) };
@@ -1265,7 +1421,7 @@ impl Cache {
                         0,
                         if block.access.len()==1 { direct.cast() } else { offsets.as_mut_ptr().cast() },
                         loops,
-                        b.vu0.vf.as_mut_ptr(),cp0,
+                        std::ptr::from_mut(b),cp0,
                     )
                 }
             };
@@ -1285,6 +1441,10 @@ impl Cache {
                 stalls += wait;
                 budget -= wait;
             }
+            let late = (b.block_clock - clock) as u32;
+            stalls += late;
+            budget -= late;
+            if (packed >> 32) as u32 & HELD != 0 { break; }
             if let Some((pa,size)) = device_store && ran == count {
                 use aruanps2_ee::EeBus;
                 b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
@@ -1313,7 +1473,14 @@ impl Cache {
             // Issue one at a time up to the exact event horizon, including
             // the last instruction's pipeline stall just like step_until.
             if !block.upper.is_empty() {
-                let now = cpu.cycles + (ran_total + stalls) as u64;
+                let mut now = cpu.cycles + (ran_total + stalls) as u64;
+                if b.vu0.running() {
+                    let wait = b.await_vu0(now, now + budget as u64);
+                    now += wait;
+                    stalls += wait as u32;
+                    budget -= wait as u32;
+                    if b.kick || b.vu0.running() { break; }
+                }
                 b.vu0.advance(now);
                 let (issued,cost)=block.upper.run(&mut b.vu0,budget);
                 stalls += cost-issued;
@@ -1335,7 +1502,9 @@ impl Cache {
             stats.crossed += (*horizon > end && cpu.cycles + (ran_total + stalls) as u64 > end) as u64;
             stats.fallback += (ran_total == 0) as u64;
         }
-        if ran_total == 0 {
+        // A wait for VU0's program can end at an interrupt, before the first
+        // instruction. Its cycles are over all the same.
+        if ran_total + stalls == 0 {
             return false;
         }
         b.now = cpu.cycles + (ran_total + stalls) as u64 - 1;
@@ -1512,6 +1681,19 @@ impl Cache {
         true
     }
 }
+/// COP2 instructions that wait for VU0's program to end: transfers with the
+/// interlock bit and all macro operations.
+fn waits_for_vu0(w: u32) -> bool { w >> 26 == 0x12 && (w & 1 != 0 || w >> 25 & 1 != 0) }
+/// One of them.
+const WAITS: u32 = 0x4A00_0000;
+
+/// VCALLMS and VCALLMSR.
+fn starts_vu0(w: u32) -> bool { w >> 25 == 0x25 && matches!(w & 63, 0x38 | 0x39) }
+/// Instructions that meet VU0, apart from its macros.
+fn meets(op: Op) -> bool {
+    matches!(op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2 | Op::Cfc2 | Op::Ctc2 | Op::Cop2)
+}
+
 fn likely(op: Op) -> bool {
     use Op::*;
     matches!(op, Bc1tl | Bc1fl | Beql | Bnel | Blezl | Bgtzl | Bltzl | Bgezl)
@@ -1534,11 +1716,29 @@ unsafe extern "win64" fn scalar(fpr: *mut u32, acc: *mut u32, flags: *mut u32, r
         let d = fpr.add(((raw >> 6) & 31) as usize);
         let op = raw & 63;
         let result = match op {
-            0 | 24 => float::add(a, b),
-            1 | 25 => float::sub(a, b),
-            2 | 26 => float::mul(a, b),
-            28 | 30 => float::madd(*acc, a, b),
-            29 | 31 => float::msub(*acc, a, b),
+            0 | 24 => float::add_no_sticky(a, b),
+            1 | 25 => float::sub_no_sticky(a, b),
+            2 | 26 => {
+                let power_fs = a & 0x007f_ffff == 0 && a & 0x7f80_0000 != 0;
+                float::mul(a, if power_fs && b & 0x007f_ffff == 0x007f_ffff { b & !1 } else { b })
+            }
+            28 | 30 | 29 | 31 => {
+                let power_fs = a & 0x007f_ffff == 0 && a & 0x7f80_0000 != 0;
+                let product = float::mul(a, if power_fs && b & 0x007f_ffff == 0x007f_ffff { b & !1 } else { b });
+                let subtract = matches!(op, 29 | 31);
+                let ea = (a >> 23) & 0xff;
+                let eb = (b >> 23) & 0xff;
+                if product.o && ea + eb > 400 {
+                    float::FRes { v: if subtract { product.v ^ float::SIGN } else { product.v }, ..product }
+                } else {
+                    let sum = if subtract {
+                        float::sub_no_sticky(*acc, product.v)
+                    } else {
+                        float::add_no_sticky(*acc, product.v)
+                    };
+                    float::FRes { v: sum.v, o: sum.o || product.o, u: sum.u || product.u }
+                }
+            }
             32 => { *d = float::itof(a, 0); return; }
             36 => { *d = float::ftoi(a, 0); return; }
             40 => { *d = float::max(a, b); return; }
@@ -1570,16 +1770,19 @@ fn branch(op: Op) -> bool {
     use Op::*;
     likely(op) || matches!(op, Bc1f | Bc1t | Beq | Bne | Blez | Bgtz | Bltz | Bgez | J | Jal | Jr | Jalr)
 }
-/// Unaligned doubleword transfers: merged into the aligned doubleword
-/// that holds the address (native only with BMI2's register shifts).
+/// Unaligned transfers: merged into the aligned word or doubleword that
+/// holds the address (native only with BMI2's register shifts).
 fn unaligned(op: Op) -> bool {
-    matches!(op, Op::Ldl | Op::Ldr | Op::Sdl | Op::Sdr)
+    use Op::*;
+    matches!(op, Ldl | Ldr | Sdl | Sdr | Lwl | Lwr | Swl | Swr)
 }
 fn memory(op: Op) -> Option<(u32, bool)> {
     use Op::*;
     Some(match op {
         Ldl | Ldr => (8, false),
         Sdl | Sdr => (8, true),
+        Lwl | Lwr => (4, false),
+        Swl | Swr => (4, true),
         Lb | Lbu => (1, false),
         Lh | Lhu => (2, false),
         Lw | Lwu | Lwc1 => (4, false),
@@ -1603,7 +1806,7 @@ fn packed(i: Inst) -> bool {
         | Pceqh | Pceqb | Pmaxh | Pminh | Pextlb | Pextlh | Pextlw | Pextub | Pextuh | Pextuw
         | Psllh | Psrlh | Psrah | Psllw | Psrlw | Psraw
         | Pcpyh | Pexeh | Prevh | Pexch | Pexew | Pexcw | Prot3w
-        | Pcpyld | Pcpyud | Ppacb | Ppach | Ppacw | Qfsrv) || (matches!(op, Pmaxw | Pminw) && std::is_x86_feature_detected!("sse4.1"))
+        | Pcpyld | Pcpyud | Pinth | Pinteh | Ppacb | Ppach | Ppacw | Qfsrv) || (matches!(op, Pmaxw | Pminw) && std::is_x86_feature_detected!("sse4.1"))
 }
 
 fn trapping(op: Op) -> bool {
@@ -1625,6 +1828,10 @@ fn dest(i: Inst) -> Option<u8> {
         Mfc0 if stored_cop0(i.rd) => i.rt,
         Qmtc2 => 0,
         Qmfc2 => i.rt,
+        // Only VU0's own registers, and none that only read VU1.
+        Ctc2 if i.rd < 28 => 0,
+        Cfc2 if !crate::bus::cfc2_observes_vu1(i.rd as u32) => i.rt,
+        Cop2 if starts_vu0(i.raw) => 0,
         Mfc1 => i.rt,
         op if uses_fpu(op) => 0,
         _ if packed(i) => i.rd,
@@ -1664,8 +1871,18 @@ fn span_end(cpu: &Ee, va: u32, pa: u32, m: &Access) -> Option<u32> {
     (!spr && end < RAM_WINDOW_END && end & RAM_MASK == last).then_some(last)
 }
 
+/// An access past the data cache to a page where a line hides what is in
+/// memory ([`crate::dcache`]). Only the interpreter tells the two apart.
+#[inline]
+pub(crate) fn under_cache(cpu: &Ee, b: &Bus, va: u32, pa: u32, span: u32) -> bool {
+    let apart = b.dcache.apart();
+    if apart.is_empty() || pa >= RAM_WINDOW_END { return false; }
+    [0, span - 1].into_iter().any(|k| cpu.past_cache(va.wrapping_add(k))
+        && apart.contains(&((pa.wrapping_add(k) & RAM_MASK) >> 12)))
+}
+
 #[derive(Clone, Copy)]
-enum Target { Ee, Prefix, Iop }
+enum Target { Ee, Plain, Prefix, Iop }
 
 /// `pa` is the physical address of `pc`.
 fn measured(stats: &mut Option<Stats>, arena: &mut Arena, pc: u32, pa: u32, bytes: &[u8], target: Target) -> Option<Block> {
@@ -1714,7 +1931,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let place = at.map(|pa| pa & !4095);
     // Short prefixes are called through their parent only. No cache
     // entry can jump to them, so omit the second guarded body.
-    let link = matches!(target, Target::Ee);
+    let link = matches!(target, Target::Ee | Target::Plain);
+    let batching = matches!(target, Target::Ee) && continuation.is_none();
+    let mut batches: Vec<Batch> = Vec::new();
     let mut timed=None;
     let mut ops: Vec<Inst> = Vec::new();
     let mut access = Vec::new();
@@ -1734,14 +1953,33 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut slot_macro = false;
     for chunk in bytes.chunks_exact(4) {
         let i = decode(u32::from_le_bytes(chunk.try_into().ok()?));
-        if !iop && has_branch && timed.is_none() && exits == 0 && continuation.is_none()
-            && !likely(ops.last()?.op) && !ops.iter().any(|o| trapping(o.op)) && aruanps2_vu::decode_macro(i.raw).is_some() {
+        let started = ops.iter().any(|o| o.op == Op::Cop2);
+        if batching && timed.is_none() && exits == 0 && !started && !ops.iter().any(|o| trapping(o.op))
+            && !(has_branch && likely(ops.last()?.op)) && let Some([reads, writes]) = crate::vujit::macro_use(i.raw)
+        {
+            let n = ops.len();
+            if batches.last().is_none_or(|b| b.stop != usize::MAX) {
+                batches.push(Batch { first: n, stop: usize::MAX, reads: 0, writes: 0, raw: Vec::new(), own: 0, run: Box::default() });
+            }
+            let b = batches.last_mut()?;
+            b.raw.resize(n - b.first, VNOP);
+            b.raw.push(i.raw);
+            b.own |= 1 << (n - b.first);
+            b.reads |= reads;
+            b.writes |= writes;
+            ops.push(decode(0));
+            if has_branch { break; }
+            continue;
+        }
+        if !iop && has_branch && batches.is_empty() && timed.is_none() && exits == 0 && continuation.is_none()
+            && !likely(ops.last()?.op) && !ops.iter().any(|o| trapping(o.op) || o.op == Op::Cop2)
+            && aruanps2_vu::decode_macro(i.raw).is_some() {
             slot_macro = true;
             ops.push(decode(0));
             break;
         }
         if !iop && !has_branch && likely(i.op) && matches!(timed, Some((_, Timed::HiLo {..}))) { break; }
-        if !iop && !has_branch && timed.is_none() && likely(i.op) && ops.len() + 2 <= MAX
+        if !iop && !has_branch && batches.is_empty() && timed.is_none() && likely(i.op) && ops.len() + 2 <= MAX
             && let Some(w) = bytes.get((ops.len()+1)*4..).and_then(|b| b.first_chunk())
             && decode(u32::from_le_bytes(*w)).op == Op::Break
             && continuation.is_none_or(|(n,_)| ops.len() >= n || ops.len()+2 < n) {
@@ -1754,7 +1992,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         // A timed instruction must issue unconditionally. Keep a single
         // reservation per block and never speculate past a trapping op.
         let special = match i.op {
-            Op::Cfc2 => Some(Timed::Cop2(i.rd)),
+            Op::Cfc2 if crate::bus::cfc2_observes_vu1(i.rd as u32) => Some(Timed::Cop2(i.rd)),
             Op::DivS|Op::SqrtS|Op::RsqrtS => Some(Timed::Divider(i.raw)),
             Op::Mfc0 if i.rd as usize!=aruanps2_ee::reg::RANDOM && (iop || !stored_cop0(i.rd)) =>
                 Some(Timed::Cop0{rd:i.rd as usize,word:i.raw}),
@@ -1783,6 +2021,13 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             }),
             _=>None,
         };
+        // The clock of a program's start is its place in the block, and what
+        // is read once at the block's entry may change with it.
+        if started && special.is_some_and(|t| !matches!(t, Timed::Divider(_)))
+            || i.op == Op::Cop2 && timed.is_some() { break; }
+        // Macros can move the clock, and must not be due when a block ends
+        // early.
+        if !batches.is_empty() && (special.is_some() || trapping(i.op)) { break; }
         let d = if let Some(t)=special {
             if iop || has_branch || exits != 0 || timed.is_some()
                 || ops.iter().any(|o|trapping(o.op)) {break;}
@@ -1798,7 +2043,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         // The fallthrough can use guarded RAM. A failed guard retries
         // from the head with no guest effects. Never speculate MMIO.
         if exits != 0 && (uses_fpu(i.op) ||
-            matches!(i.op,Op::Qmtc2|Op::Qmfc2) || trapping(i.op)) { break; }
+            meets(i.op) && memory(i.op).is_none() || trapping(i.op)) { break; }
         // Only admit an IOP load with an exception-free, non-branch delay
         // instruction. Both execute in the same validated block. No load
         // may be pending at either end of a block.
@@ -1823,7 +2068,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         if iop && (i.op == Op::Jalr || packed(i) || trapping(i.op) || unaligned(i.op)
             || matches!(i.op, Op::Lwu | Op::Ld | Op::Lq | Op::Sd | Op::Sq | Op::Lqc2 | Op::Sqc2)
             || likely(i.op) || uses_fpu(i.op) || matches!(i.op,
-            Op::Qmtc2 | Op::Qmfc2 | Op::Cache | Op::Mtsa | Op::Mtsab | Op::Mtsah | Op::Mfsa | Op::Plzcw |
+            Op::Qmtc2 | Op::Qmfc2 | Op::Ctc2 | Op::Cfc2 | Op::Cop2 | Op::Cache | Op::Mtsa | Op::Mtsab | Op::Mtsah | Op::Mfsa | Op::Plzcw |
             Op::Daddu | Op::Dsubu | Op::Daddiu | Op::Movz | Op::Movn | Op::Sync | Op::Pref
             | Op::Dsll | Op::Dsrl | Op::Dsra | Op::Dsll32 | Op::Dsrl32 | Op::Dsra32
             | Op::Dsllv | Op::Dsrlv | Op::Dsrav)) {
@@ -1831,8 +2076,11 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         }
         // BEQ and BNE have no link-register side effect. On overflow
         // in their delay slot we can retry the pair from the branch.
+        // The same goes for a transfer VU0 is not ready for, unless the
+        // branch reads what it wrote.
         if has_branch && (branch(i.op) || (trapping(i.op)
-            && !matches!(ops.last()?.op, Op::Beq | Op::Bne))) {
+            && !matches!(ops.last()?.op, Op::Beq | Op::Bne))
+            || meets(i.op) && ops.last()?.op == Op::Jalr) {
             break;
         }
         // Stores cannot alias this code page. Keep the arithmetic and
@@ -1854,9 +2102,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             let offset = delta.wrapping_add(i.imm);
             access.push(Access {
                 base: base as u8,
-                offset: if wide { offset.wrapping_sub(7) } else { offset },
+                offset: if wide { offset.wrapping_sub(size - 1) } else { offset },
                 size: if wide { 1 } else { size as u8 },
-                span: if wide { 15 } else { size as u16 },
+                span: if wide { size as u16 * 2 - 1 } else { size as u16 },
                 step: 0,
                 store: w,
                 at: ops.len() as u8,
@@ -1877,6 +2125,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             };
             written |= 1 << d
         }
+        if let Some(b) = batches.last_mut() && b.stop == usize::MAX && b.before(&i) { b.stop = ops.len(); }
         ops.push(i);
         if matches!(special, Some(Timed::Divider(_))) { break; }
         after_store |= store;
@@ -1891,7 +2140,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         // Link either direction's fallthrough. Keep backedges to the
         // entry for the polling-loop emitter. A callee uses its own PC
         // and ends at the next branch, with no internal side exits.
-        if has_branch && !iop && timed.is_none() && continuation.is_none_or(|(n,_)| ops.len()<n) && exits.count_ones() < 4 && ops.len() + 2 <= MAX && pc & 0xffff_e000 != 0x8000_0000 {
+        if has_branch && !iop && batches.is_empty() && timed.is_none() && continuation.is_none_or(|(n,_)| ops.len()<n) && exits.count_ones() < 4 && ops.len() + 2 <= MAX && pc & 0xffff_e000 != 0x8000_0000 {
             let br = ops[ops.len()-2];
             if matches!(br.op, Op::Beq | Op::Bne | Op::Blez | Op::Bgtz | Op::Bltz | Op::Bgez)
                 && br.imm != 0 && br.imm.wrapping_add(ops.len() as u32-1) != 0 && !(br.op == Op::Beq && br.rs == br.rt)
@@ -1923,6 +2172,10 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         exits &= !(1 << ops.len());
         has_branch = true;
     }
+    let mut slack = 0;
+    for b in &mut batches { slack += b.close(arena)?; }
+    // Too much for one budget check.
+    if slack > 128 { return compile_path(arena, pc, at, bytes, Target::Plain, continuation); }
     let mut upper = Macros::default();
     let mut upper_raw = Vec::new();
     if slot_macro {
@@ -1972,7 +2225,11 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             scalar:false,
             timed:None,
             prefixes: Vec::new(),
-            interlock: Some(0),
+            alone: None,
+            starts: false,
+            within: false,
+            batches,
+            slack: 0,
             cuts: (0, 0),
             device: false,
             vu: true,
@@ -2019,13 +2276,15 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let count_loop = matches!(timed, Some((_, Timed::Cop0 {rd: aruanps2_ee::reg::COUNT,..})))
         && exits == 0 && access.is_empty() && ops.iter().all(|i|
             !trapping(i.op) && !uses_fpu(i.op) && !likely(i.op)
-            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2));
+            && !meets(i.op));
     // Within one service slice a CFC2-only poll sees one stable
     // value. Every branch and delay slot still executes on each trip.
     let vu_poll = matches!(timed, Some((_, Timed::Cop2(_)))) && exits == 0
         && access.is_empty() && !ops.iter().any(|i| uses_fpu(i.op) || likely(i.op)
-            || matches!(i.op, Op::Qmfc2 | Op::Qmtc2));
-    let repeat = (timed.is_none() || count_loop || vu_poll) && backedge && access.iter().all(|m|
+            || meets(i.op) && i.op != Op::Cfc2);
+    let starts = ops.iter().any(|i| i.op == Op::Cop2);
+    let batched = !batches.is_empty();
+    let repeat = (timed.is_none() || count_loop || vu_poll) && backedge && !starts && !batched && access.iter().all(|m|
         (!m.store || !iop) && (written & (1 << m.base) == 0 || loop_base.is_some()));
     // Map each memory instruction to a checked range. A stack spill can
     // share one translation even if unrelated loads occur between stores.
@@ -2065,7 +2324,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     // affine, alignment-preserving update for *every* data base, even
     // when several operands share the same register. Internal branches
     // may leave early, but only a full iteration updates the host bases.
-    let stream = !iop && !repeat && backedge && timed.is_none()
+    let stream = !iop && !repeat && backedge && timed.is_none() && !starts && !batched
         && !access.is_empty() && !ops.iter().any(|i| likely(i.op) || trapping(i.op) || unaligned(i.op))
         && access.iter_mut().all(|m| {
             let Some((r,delta)) = bases[m.base as usize] else { return false };
@@ -2082,7 +2341,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut defined = 1u32;
     let inert = (timed.is_none() || vu_poll) && exits == 0 && !access.iter().any(|m| m.store) && repeat && ops.iter().all(|i| {
         if uses_fpu(i.op) || trapping(i.op) || packed(*i)
-            || matches!(i.op, Op::Qmtc2 | Op::Qmfc2 | Op::Lqc2 | Op::Movz | Op::Movn)
+            || matches!(i.op, Op::Qmtc2 | Op::Qmfc2 | Op::Lqc2 | Op::Ctc2 | Op::Movz | Op::Movn)
             || unaligned(i.op) {
             return false;
         }
@@ -2103,9 +2362,15 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         stable
     });
     let scalar_block = !iop && timed.is_none() && upper.is_empty() && !repeat && !stream
-            && !ops.iter().any(|i|
-                matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
-    let vector = ops.iter().any(|i|matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+            && !batched && !ops.iter().any(|i| meets(i.op));
+    // Instructions that go to VU0 at their own clock.
+    let transfer = |n: usize| meets(ops[n].op) && !matches!(timed, Some((at, Timed::Cop2(_))) if at as usize == n);
+    let vector = batched || (0..ops.len()).any(transfer);
+    let within = batched || (0..ops.len()).any(|n| transfer(n) && matches!(ops[n].op, Op::Cfc2 | Op::Ctc2 | Op::Cop2));
+    // Loops and the wait for a multiplier have no such clock, a macro in a
+    // delay slot cannot wait, and VPU-STAT was read at the block's entry.
+    let alone = slot_macro || batched || matches!(timed, Some((_, Timed::Cop2(_))))
+        || vector && (repeat || stream || matches!(timed, Some((_, Timed::HiLo {..}))));
     let fpu = ops.iter().any(|i|uses_fpu(i.op));
     let cop0 = ops.iter().any(|i| matches!(i.op, Op::Cache | Op::Mfc0));
     // Stable memory addresses can be guarded once for all iterations.
@@ -2142,7 +2407,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         }
     }
     let fpu = fpu || matches!(timed, Some((_, Timed::Divider(_))));
-    let uses = (fpu && whole && !repeat && hilo.is_none())
+    let uses = (fpu && whole && !repeat && hilo.is_none() && !starts && !batched)
         .then_some((&fpu_first, (ops.len() + behind) as u32));
     let pc_at = |n:usize| match continuation {
         Some((split,to)) if n >= split => to.wrapping_add((n-split) as u32 * 4),
@@ -2175,7 +2440,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 || matches!(i.op, Op::Mfsa | Op::Mtsa | Op::Mtsab | Op::Mtsah));
         Some(chain::Link { pc,at:place,slot_macro,count:issues as i32,access:&access,split:continuation,successor,
             partial:exits!=0 || check.is_some() || ops.iter().any(|i|trapping(i.op)),likely:ops.iter().any(|i|likely(i.op)),
-            fpu,cop0,vector,inert,repeat:trips && !inert,loop_base:loop_base.filter(|_| trips),
+            fpu,cop0,vector,alone,starts,within,slack:slack as i32,inert,repeat:trips && !inert,loop_base:loop_base.filter(|_| trips),
             macros,hilo,read_only,uses,divider,cop2 })
     } else {None};
     let mut a = VecAssembler::<X64Relocation>::new(0);
@@ -2184,9 +2449,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     // line: its guards, the body, its way on. The body then runs with a trip
     // count of zero, which a standalone call never asks for. Everything else
     // calls the body.
-    let tail_link = link && timed.is_none() && upper.is_empty() && !repeat && !stream
+    let tail_link = link && timed.is_none() && upper.is_empty() && !repeat && !stream && !batched
         && exits == 0 && ops.iter().all(|i| !trapping(i.op) && !likely(i.op)
-            && !matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Lqc2 | Op::Sqc2));
+            && !meets(i.op));
     let mut entry = None;
     let guards = linked.filter(|_| tail_link).and_then(|l| {
         let at = a.offset().0;
@@ -2204,6 +2469,16 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut cached = None;
     let mut allocated_until = 0;
     let mut fp = fpu::Fpu::default();
+    // Transfers that find VU0 at work: the way there and back, and out.
+    let mut met = Vec::new();
+    let ask = a.new_dynamic_label();
+    let give = a.new_dynamic_label();
+    macro_rules! hand_over {
+        ($b:expr) => {{
+            let b: &Batch = $b;
+            dynasm!(a;mov eax,b.first as i32;mov r11,QWORD std::ptr::from_ref(&*b.run) as i64;call =>give);
+        }};
+    }
     if stream && exits == 0 && std::is_x86_feature_detected!("avx2") {
         stream::copy_pairs(&mut a, &ops, &access);
     }
@@ -2233,6 +2508,10 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     let mut marks = vec![(start, 0)];
     for (n, i) in ops.iter().enumerate() {
         use Op::*;
+        if let Some(b) = batches.iter().find(|b| b.stop == n) {
+            hand_over!(b);
+            cached = None;
+        }
         if n < allocated_until { continue; }
         #[cfg(feature = "observe")]
         if n != 0 { marks.push((a.offset().0, n)); }
@@ -2261,6 +2540,16 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         // A no-op still retires, but does not clobber the forwarded value.
         if i.raw == 0 { continue; }
         let previous = cached.take();
+        if transfer(n) && (!alone || matches!(i.op, Cfc2 | Ctc2 | Cop2) || ops[..n].iter().any(|i| i.op == Cop2)) {
+            let (slow, back, held) = (a.new_dynamic_label(), a.new_dynamic_label(), a.new_dynamic_label());
+            if matches!(i.op, Cfc2 | Ctc2 | Cop2) {
+                dynasm!(a;mov eax,n as i32;mov r11d,i.raw as i32;call =>ask;jz =>held);
+                met.push((None, held, n));
+                continue;
+            }
+            dynasm!(a;mov r11,[rsp+40];cmp BYTE [r11+RUNNING],0;jne =>slow;=>back);
+            met.push((Some((slow, back)), held, n));
+        }
         let stride = if iop { 4 } else { 16 };
         let s = i.rs as i32 * stride;
         let t = i.rt as i32 * stride;
@@ -2424,13 +2713,13 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 Lqc2 => {
                     let vf = i.rt as i32 * 16;
                     if vf != 0 {
-                        dynasm!(a;movdqu xmm0,[rdx+r11];mov rax,[rsp+40];movdqu [rax+vf],xmm0);
+                        dynasm!(a;movdqu xmm0,[rdx+r11];mov rax,[rsp+40];movdqu [rax+VF+vf],xmm0);
                     }
                     continue;
                 }
                 Sqc2 => {
                     let vf = i.rt as i32 * 16;
-                    dynasm!(a;mov rax,[rsp+40];movdqu xmm0,[rax+vf];movdqu [rdx+r11],xmm0);
+                    dynasm!(a;mov rax,[rsp+40];movdqu xmm0,[rax+VF+vf];movdqu [rdx+r11],xmm0);
                     continue;
                 }
                 Lwc1 => {
@@ -2494,6 +2783,36 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                         }
                     }
                 }
+                Lwl | Lwr | Swl | Swr => {
+                    // The same with a word, 3 bytes before the address.
+                    dynasm!(a;push r10;mov eax,[rcx+s];add eax,imm;and eax,3
+                        ;lea r10,[r11+3];sub r10,rax;shl eax,3);
+                    if matches!(i.op, Lwl | Swl) {
+                        dynasm!(a;mov r11d,24;sub r11d,eax);
+                    } else {
+                        dynasm!(a;mov r11d,eax);
+                    }
+                    match i.op {
+                        Lwl => dynasm!(a;mov eax,1;shlx eax,eax,r11d;dec eax;and eax,[rcx+t]
+                            ;shlx r11d,[rdx+r10],r11d;or eax,r11d;cdqe;pop r10),
+                        // Only a whole word reaches the upper half.
+                        Lwr => dynasm!(a;test r11d,r11d;jnz >part
+                            ;movsxd rax,DWORD [rdx+r10];jmp >done
+                            ;part:;mov eax,-1;shrx eax,eax,r11d;not rax;and rax,[rcx+t]
+                            ;shrx r11d,[rdx+r10],r11d;or rax,r11
+                            ;done:;pop r10),
+                        Swl => {
+                            dynasm!(a;mov eax,-1;shrx eax,eax,r11d;not eax;and eax,[rdx+r10]
+                                ;shrx r11d,[rcx+t],r11d;or eax,r11d;mov [rdx+r10],eax;pop r10);
+                            continue;
+                        }
+                        _ => {
+                            dynasm!(a;mov eax,-1;shlx eax,eax,r11d;not eax;and eax,[rdx+r10]
+                                ;shlx r11d,[rcx+t],r11d;or eax,r11d;mov [rdx+r10],eax;pop r10);
+                            continue;
+                        }
+                    }
+                }
                 Sb => dynasm!(a;mov eax,[rcx+t];mov [rdx+r11],al),
                 Sh => dynasm!(a;mov eax,[rcx+t];mov [rdx+r11],ax),
                 Sw => dynasm!(a;mov eax,[rcx+t];mov [rdx+r11],eax),
@@ -2517,13 +2836,12 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 dynasm!(a;mov [rcx+FPR+fd],eax);
                 continue;
             }
-            // Interlocked moves have already checked VU0 at block entry.
             if matches!(i.op, Qmfc2 | Qmtc2) {
                 let vf = i.rd as i32 * 16;
                 if i.op == Qmtc2 && vf != 0 {
-                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[rcx+t];movdqu [r11+vf],xmm0);
+                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[rcx+t];movdqu [r11+VF+vf],xmm0);
                 } else if i.op == Qmfc2 && d != 0 {
-                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[r11+vf];movdqu [rcx+d],xmm0);
+                    dynasm!(a;mov r11,[rsp+40];movdqu xmm0,[r11+VF+vf];movdqu [rcx+d],xmm0);
                 }
                 continue;
             }
@@ -2540,8 +2858,9 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
             if matches!(i.op, Mtsa | Mtsab | Mtsah) {
                 if i.rs == 0 { dynasm!(a;xor eax,eax); } else { dynasm!(a;mov eax,[rcx+s]); }
                 match i.op {
-                    Mtsab => dynasm!(a;xor eax,z;and eax,15;shl eax,3),
-                    Mtsah => dynasm!(a;xor eax,z;and eax,7;shl eax,4),
+                    Mtsa => dynasm!(a;and eax,15),
+                    Mtsab => dynasm!(a;xor eax,z;and eax,15),
+                    Mtsah => dynasm!(a;xor eax,z;and eax,7;shl eax,1),
                     _ => {}
                 }
                 dynasm!(a;mov [rcx+SA],eax);
@@ -2622,7 +2941,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                 Qfsrv => {
                     // (rs:rt) >> SA bits: pick three of the four 64-bit
                     // words by SA bit 6, then two double shifts by SA & 63.
-                    dynasm!(a; push rdx; push r8; mov r11,rcx; mov ecx,[r11+SA]; and ecx,127
+                    dynasm!(a; push rdx; push r8; mov r11,rcx; mov ecx,[r11+SA]; and ecx,15; shl ecx,3
                         ; test ecx,64; jnz >upper
                         ; mov rax,[r11+t]; mov rdx,[r11+t+8]; mov r8,[r11+s]; jmp >shift
                         ; upper: ; mov rax,[r11+t+8]; mov rdx,[r11+s]; mov r8,[r11+s+8]
@@ -2686,6 +3005,10 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
                         Pextuw => dynasm!(a;punpckhdq xmm1,xmm0;movdqa xmm0,xmm1),
                         Pcpyld => dynasm!(a;punpcklqdq xmm1,xmm0;movdqa xmm0,xmm1),
                         Pcpyud => dynasm!(a;punpckhqdq xmm0,xmm1),
+                        // Halfwords of rt and rs by turns: the lower four with
+                        // the upper four, or the even ones.
+                        Pinth => dynasm!(a;psrldq xmm0,8;punpcklwd xmm1,xmm0;movdqa xmm0,xmm1),
+                        Pinteh => dynasm!(a;pslld xmm0,16;pslld xmm1,16;psrld xmm1,16;por xmm0,xmm1),
                         // Even words / halfwords / bytes of rt, then of rs.
                         Ppacw => dynasm!(a;pshufd xmm1,xmm1,0x08;pshufd xmm0,xmm0,0x08
                             ;punpcklqdq xmm1,xmm0;movdqa xmm0,xmm1),
@@ -2787,6 +3110,7 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
     if let Some((_,reg)) = delayed {
         dynasm!(a;movd DWORD [rcx+reg],xmm2);
     }
+    if let Some(b) = batches.last().filter(|b| b.stop >= ops.len()) { hand_over!(b); }
     if !has_branch {
         let addr = pc_at(ops.len()) as i32;
         dynasm!(a;mov r10d,addr)
@@ -2827,6 +3151,37 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         dynasm!(a;=>annul;dec r9d;bts r9d,31;mov eax,r10d;shl r9,32;or rax,r9;ret);
     }
     fp.finish(&mut a);
+    if batched {
+        // `pass` for the run at R11, from instruction EAX on. No vector
+        // register is in use between two instructions.
+        dynasm!(a;=>give;sub rsp,80;mov [rsp+32],rcx;mov [rsp+40],rdx;mov [rsp+48],r8;mov [rsp+56],r9;mov [rsp+64],r10
+            ;mov r8d,eax;mov rdx,r11;mov rcx,[rsp+80+8+40]
+            ;mov rax,QWORD pass as *const () as i64;call rax
+            ;mov rcx,[rsp+32];mov rdx,[rsp+40];mov r8,[rsp+48];mov r9,[rsp+56];mov r10,[rsp+64]
+            ;add rsp,80;ret);
+    }
+    if !met.is_empty() {
+        for (way, held, n) in met {
+            if let Some((slow, back)) = way {
+                dynasm!(a;=>slow;mov eax,n as i32;mov r11d,ops[n].raw as i32;call =>ask;jnz =>back);
+            }
+            // A delay slot goes together with its branch, as after a trap.
+            let retry = if n > 0 && branch(ops[n-1].op) { n - 1 } else { n };
+            let prefix = ((retry as i32 + 1) << 16) | 0x4000_0000 | HELD as i32;
+            dynasm!(a;=>held;or r9d,prefix;shl r9,32;mov eax,pc_at(retry) as i32;or rax,r9;ret);
+        }
+        // `meet` for instruction EAX, word R11D, with everything a body keeps
+        // between instructions left alone. ZF set: leave.
+        dynasm!(a;=>ask;sub rsp,176;mov [rsp+32],rcx;mov [rsp+40],rdx;mov [rsp+48],r8;mov [rsp+56],r9;mov [rsp+64],r10
+            ;movups [rsp+80],xmm0;movups [rsp+96],xmm1;movups [rsp+112],xmm2;movups [rsp+128],xmm3
+            ;movups [rsp+144],xmm4;movups [rsp+160],xmm5
+            ;mov edx,eax;mov r8d,r11d;mov r9,rcx;mov rcx,[rsp+176+8+40]
+            ;mov rax,QWORD meet as *const () as i64;call rax
+            ;movups xmm0,[rsp+80];movups xmm1,[rsp+96];movups xmm2,[rsp+112];movups xmm3,[rsp+128]
+            ;movups xmm4,[rsp+144];movups xmm5,[rsp+160]
+            ;mov rcx,[rsp+32];mov rdx,[rsp+40];mov r8,[rsp+48];mov r9,[rsp+56];mov r10,[rsp+64]
+            ;add rsp,176;test eax,eax;ret);
+    }
     if let Some(l) = linked.filter(|_| !tail_link) { entry = l.emit(&mut a); }
     #[cfg(feature = "observe")]
     let len = a.offset().0;
@@ -2850,8 +3205,12 @@ fn compile_path(arena: &mut Arena, pc:u32, at:[u32;2], bytes:&[u8], target:Targe
         scalar:scalar_block,
         timed,
         prefixes: Vec::new(),
-        interlock: ops.iter().position(|i| matches!(i.op, Op::Qmfc2 | Op::Qmtc2 | Op::Cfc2 | Op::Lqc2 | Op::Sqc2))
-            .or((!upper.is_empty()).then_some(issues)).map(|at| at as u32),
+        alone: alone.then(|| ops.iter().position(|i| meets(i.op)).unwrap_or(issues)
+            .min(batches.first().map_or(usize::MAX, |b| b.first)) as u32),
+        starts,
+        within,
+        batches,
+        slack: slack as u8,
         vu: !upper.is_empty() || vector || matches!(timed, Some((_, Timed::Cop2(_)))),
         fpu,
         cop0,
@@ -3980,15 +4339,16 @@ mod tests {
     }
 
     #[test]
-    fn unaligned_doubleword_transfers_match_the_interpreter() {
+    fn unaligned_transfers_match_the_interpreter() {
         if !std::is_x86_feature_detected!("bmi2") { return; }
         let start = 0x8000_4000u32;
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
-        // LDL, LDR, SDL, SDR rt=r3, base r2; then ADDIU r4,r4,1 and a stop.
-        for op in [0x1Au32, 0x1B, 0x2C, 0x2D] {
+        // LDL, LDR, SDL, SDR, LWL, LWR, SWL, SWR rt=r3, base r2; then
+        // ADDIU r4,r4,1 and a stop.
+        for op in [0x1Au32, 0x1B, 0x2C, 0x2D, 0x22, 0x26, 0x2A, 0x2E] {
             for k in 0..8u32 {
-                for imm in [0u32, 7, 0xFFF9] {
+                for imm in [0u32, 3, 7, 0xFFF9] {
                     let program = [op << 26 | 2 << 21 | 3 << 16 | imm, 0x2484_0001, 0x0000_000c];
                     let memory: Vec<u32> = (0..16).map(|_| next() as u32).collect();
                     let value = (next() as u128) << 64 | next() as u128;
@@ -4033,9 +4393,10 @@ mod tests {
     fn an_unaligned_transfer_in_a_delay_slot_keeps_the_branch_target() {
         if !std::is_x86_feature_detected!("bmi2") { return; }
         let start = 0x8000_4000u32;
-        // addiu r4,r4,1; bne r4,r0,+3 (to start+20); ldl/sdl r3,7(r2) in
-        // the delay slot; stop; stop; addiu r5,r5,1; stop.
-        for (op, taken) in [(0x1Au32, true), (0x2C, true), (0x1A, false), (0x2C, false)] {
+        // addiu r4,r4,1; bne r4,r0,+3 (to start+20); ldl/sdl/lwr/swl
+        // r3,7(r2) in the delay slot; stop; stop; addiu r5,r5,1; stop.
+        for (op, taken) in [(0x1Au32, true), (0x2C, true), (0x1A, false), (0x2C, false),
+            (0x26, true), (0x2A, true), (0x26, false), (0x2A, false)] {
             let program = [0x2484_0001u32, 0x1480_0003, op << 26 | 2 << 21 | 3 << 16 | 7,
                 0x0000_000c, 0x0000_000c, 0x24a5_0001, 0x0000_000c];
             let setup = |b: &mut Bus, cpu: &mut Ee| {
@@ -4084,7 +4445,13 @@ mod tests {
         if !std::is_x86_feature_detected!("bmi2") { return; }
         let start = 0x8000_4000u32;
         let w = |op: u32, rt: u32, imm: u32| op << 26 | 2 << 21 | rt << 16 | imm;
-        let programs: [[u32; 5]; 4] = [
+        let programs: [[u32; 5]; 7] = [
+            // lwl r3,3(r2); lwr r3,0(r2): an unaligned word load
+            [w(0x22, 3, 3), w(0x26, 3, 0), 0x2484_0001, 0x0000_000c, 0],
+            // swl r3,3(r2); swr r3,0(r2): an unaligned word store
+            [w(0x2A, 3, 3), w(0x2E, 3, 0), 0x2484_0001, 0x0000_000c, 0],
+            // a word copy: store pair, then load pair from the same bytes
+            [w(0x2A, 3, 3), w(0x2E, 3, 0), w(0x22, 6, 3), w(0x26, 6, 0), 0x0000_000c],
             // ldl r3,7(r2); ldr r3,0(r2): an unaligned doubleword load
             [w(0x1A, 3, 7), w(0x1B, 3, 0), 0x2484_0001, 0x0000_000c, 0],
             // sdl r3,7(r2); sdr r3,0(r2): an unaligned doubleword store
@@ -5256,7 +5623,7 @@ mod tests {
                 tested += 1;
             }
         }
-        assert_eq!(tested, 42 + 7 + 6*32 + 2 * std::is_x86_feature_detected!("sse4.1") as usize);
+        assert_eq!(tested, 44 + 7 + 6*32 + 2 * std::is_x86_feature_detected!("sse4.1") as usize);
     }
 
     #[test]
@@ -5813,7 +6180,7 @@ mod tests {
             let end=cpu.cycles+8;
             assert!(c.run(&mut cpu,&mut b,end));
             for _ in 0..8 { other.step(&mut b); }
-            assert_eq!((cpu.fpr,cpu.acc,cpu.fcr31),(other.fpr,other.acc,other.fcr31));
+            assert_eq!((cpu.fpr,cpu.acc,cpu.fcr31),(other.fpr,other.acc,other.fcr31), "value {value:08x}");
         }
     }
 
@@ -5892,7 +6259,8 @@ mod tests {
                     words.extend(std::iter::repeat_n(ADDIU, gap as usize));
                     let block = start + 4 * words.len() as u32;
                     if load { words.push(LW); }
-                    words.extend([ADD_S, ADDIU, VADD, VMUL, 0]);
+                    // b +1 ends the block, so that all of it fits the budget.
+                    words.extend([ADD_S, ADDIU, VADD, VMUL, 0x1000_0001, 0]);
                     let mut buses = [Bus::new(), Bus::new()];
                     let mut cpus = [running(), running()];
                     for (b, e) in buses.iter_mut().zip(cpus.iter_mut()) {
@@ -6159,6 +6527,126 @@ mod tests {
             }
         }
         assert!(linked[0] > 50 && linked[1] > 20, "{linked:?} CFC2 / VIADDI blocks linked");
+    }
+
+    /// Everything the EE does with VU0, at random and in a loop that is hot:
+    /// macros one by one between ordinary instructions, transfers and control
+    /// registers with and without interlock beside a running program, starts
+    /// of further programs, in delay slots as well. The programs end, stop at
+    /// D and T bits, or release the interlock at M bits. A compiled machine
+    /// and a stepped one agree wherever they are looked at.
+    #[test]
+    fn everything_with_vu0_matches_the_interpreter_beside_its_programs() {
+        const CODE: u32 = 0x0010_0000;
+        const DATA: u32 = 0x0012_0000;
+        let mut seed = 0x6A09_E667_F3BC_C908u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut linked = [0; 6];
+        for trial in 0..48 {
+            let ordinary = |r: u64| ((r >> 63) as u32) << 31 | (122 + (r >> 8) as u32 % 9) << 23 | (r >> 20) as u32 & 0x7f_ffff;
+            // Few registers: dependences. Many: longer batches.
+            let regs = [4, 8, 24][trial % 3];
+            let arith = |r: u64, s: u64| {
+                let reg = |r: u64| 1 + (r % regs) as u32;
+                (1 + (s >> 8) as u32 % 15) << 21 | reg(r >> 8) << 16 | reg(r >> 16) << 11 | reg(r >> 24) << 6
+                    | [0x28, 0x28, 0x2c, 0x2a, 0x29, 0x2d, 0x2b, 0x18, 0x01, 0x1c, 0x20][s as usize % 11]
+            };
+            let micro: Vec<u32> = (0..512).flat_map(|n| {
+                let (r, s, t) = (next(), next(), next());
+                let (vi, vf) = (1 + (t >> 8) as u32 % 14, 1 + (t >> 16) as u32 % regs as u32);
+                let lower = match t % 9 {
+                    0 | 1 => 0x1000_0801 | vi << 16, // iaddiu vi,vi1,1
+                    2 => 0x01e0_0000 | vf << 16 | (t >> 24) as u32 % 64, // lq vf,n(vi0)
+                    3 => 0x03e0_0000 | vf << 11 | (t >> 24) as u32 % 64, // sq vf,n(vi0)
+                    4 => 0x8000_03bc | vf << 16 | vf << 11, // div q,vfx,vfx
+                    5 if n % 3 == 0 => 0x5200_0002 | vi << 16, // ibne vi,vi0,+2
+                    _ => 0x8000_033c,
+                };
+                let stop = match (s >> 32) % 64 { 0..=4 => 1 << 30, 5 => 1 << 28, 6 => 1 << 27, 7..=12 => 1 << 29, _ => 0 };
+                [lower, stop | if r >> 60 < 5 { 0x2ff } else { arith(r, s) }]
+            }).collect();
+            let mut code = Vec::new();
+            let simple = |next: &mut dyn FnMut() -> u64| {
+                let (r, s) = (next(), next());
+                let (rs, rt, rd) = (8 + (r >> 8) as u32 % 6, 8 + (r >> 12) as u32 % 6, 8 + (r >> 16) as u32 % 6);
+                let vf = 1 + (r >> 24) as u32 % regs as u32;
+                let hold = (r >> 40 & 3 == 0) as u32;
+                let off = (r >> 32) as u32 % 16 * 16;
+                match r % 28 {
+                    0..=9 => 0x4a00_0000 | arith(s, next()),
+                    10 => 0x4a00_03bc | vf << 16 | vf << 11, // vdiv
+                    11 => [0x4a00_03bf, 0x4a00_02ff, 0x4a01_1070][(r >> 44) as usize % 3], // vwaitq, vnop, viadd
+                    12 => 0x4820_0000 | rt << 16 | vf << 11 | hold, // qmfc2
+                    13 => 0x48a0_0000 | rt << 16 | vf << 11 | hold, // qmtc2
+                    14 | 15 => 0xda00_0000 | vf << 16 | off, // lqc2
+                    16 | 17 => 0xfa00_0000 | vf << 16 | off, // sqc2
+                    18 => 0x4840_0000 | rt << 16 | [1, 2, 3, 16, 17, 18, 22, 26, 29][(r >> 44) as usize % 9] << 11 | hold, // cfc2
+                    19 => 0x48c0_0000 | rt << 16 | [1, 2, 3, 16, 18, 21, 22, 27][(r >> 44) as usize % 8] << 11 | hold, // ctc2
+                    20 | 21 => 0x8e00_0000 | rt << 16 | off, // lw
+                    22 => 0xae00_0000 | rt << 16 | off, // sw
+                    23 => 0x0000_0018 | rs << 21 | rt << 16 | rd << 11, // mult
+                    _ => 0x0000_0021 | rs << 21 | rt << 16 | rd << 11, // addu
+                }
+            };
+            while code.len() < 90 {
+                let r = next();
+                let (rs, rt) = (8 + (r >> 8) as u32 % 6, 8 + (r >> 12) as u32 % 6);
+                match r % 16 {
+                    0 => code.push(0x4a00_0038 | (r >> 20) as u32 % 512 << 6), // vcallms
+                    1 if r >> 60 < 6 => code.push(0x4a00_d839), // vcallmsr
+                    2 | 3 => {
+                        // Forward over up to three, the slot can be a likely one.
+                        let skip = 1 + (r >> 20) as u32 % 3;
+                        code.push([0x1000_0000, 0x1400_0000, 0x5000_0000, 0x5400_0000][(r >> 24) as usize % 4] | rs << 21 | rt << 16 | skip);
+                        for _ in 0..=skip { code.push(simple(&mut next)); }
+                    }
+                    _ => code.push(simple(&mut next)),
+                }
+            }
+            code.extend([0x1000_0000 | (-(code.len() as i32) - 1) as u32 & 0xffff, 0x2508_0001]); // b start; addiu
+            let mut machines = [crate::Ps2::new(), crate::Ps2::new()];
+            let values: Vec<u32> = (0..4 * 32 + 256 + 6).map(|_| ordinary(next())).collect();
+            for (p, compiled) in machines.iter_mut().zip([true, false]) {
+                p.set_recompilers(compiled);
+                for (n, &w) in code.iter().enumerate() { p.bus.write32(CODE + 4 * n as u32, w); }
+                for (n, &w) in micro.iter().enumerate() { p.bus.vu0.micro[4 * n..4 * n + 4].copy_from_slice(&w.to_le_bytes()); }
+                for (n, &v) in values[..128].iter().enumerate().skip(4) { p.bus.vu0.vf[n / 4][n % 4] = v; }
+                for (n, &v) in values[128..384].iter().enumerate() { p.bus.write32(DATA + 4 * n as u32, v); }
+                p.ee.cop0[reg::STATUS] = aruanps2_ee::status::CU0 | aruanps2_ee::status::CU1 | aruanps2_ee::status::CU2;
+                p.ee.jump(0x8000_0000 | CODE);
+                for n in 0..6 { p.ee.set_gpr32(8 + n, values[384 + n]); }
+                p.ee.set_gpr32(16, 0x8000_0000 | DATA);
+                if trial % 4 == 0 { aruanps2_ee::EeBus::ctc2(&mut p.bus, 28, 0xc); } // DE0, TE0
+            }
+            for look in 0..400 {
+                let cycles = if look == 0 { 30_000 } else { 1 + next() % [12, 90, 700][look % 3] };
+                for p in &mut machines { p.run_cycles(cycles); }
+                let [fast, slow] = &machines;
+                let label = format!("trial {trial} look {look} pc {:x} / {:x}, cycle {} / {}", fast.ee.pc, slow.ee.pc, fast.ee.cycles, slow.ee.cycles);
+                assert_eq!((fast.ee.pc, fast.ee.in_delay, fast.ee.cycles), (slow.ee.pc, slow.ee.in_delay, slow.ee.cycles), "{label}");
+                assert!(fast.ee.gpr == slow.ee.gpr, "{label}: {:x?} / {:x?}", &fast.ee.gpr[8..14], &slow.ee.gpr[8..14]);
+                assert_eq!((fast.ee.hi, fast.ee.lo), (slow.ee.hi, slow.ee.lo), "{label}");
+                let (a, b) = (&fast.bus.vu0, &slow.bus.vu0);
+                assert_eq!((a.running(), a.cycle), (b.running(), b.cycle), "{label}: VU0");
+                let [mut x, mut y] = [aruan_snap::Writer::new(), aruan_snap::Writer::new()];
+                a.save(&mut x);
+                b.save(&mut y);
+                assert!(x.buf == y.buf, "{label}: VU0 {:x?} {:x?} / {:x?} {:x?}", a.vi, a.vf, b.vi, b.vf);
+                for n in 0..256 { assert_eq!(fast.bus.ram[(DATA + n) as usize], slow.bus.ram[(DATA + n) as usize], "{label}"); }
+            }
+            for n in 0..code.len() {
+                let Some(block) = machines[0].jit.entry((0x8000_0000 | CODE) + 4 * n as u32).block.as_deref() else { continue };
+                linked[0] += (block.batches.len() > 1) as u32;
+                linked[1] += block.starts as u32;
+                linked[2] += block.alone.is_some() as u32;
+                for w in block.words.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())) {
+                    linked[3] += (w >> 21 == 0x242) as u32;
+                    linked[4] += (w >> 21 == 0x246) as u32;
+                    linked[5] += (w >> 26 == 0x36) as u32;
+                }
+            }
+        }
+        assert!(linked.iter().all(|&n| n > 40), "{linked:?} blocks");
     }
 
     /// Scratchpad operands of chained blocks: every size in every page and

@@ -160,9 +160,17 @@ pub const MODSTART_PRIORITY: u32 = 8;
 pub const MODSTART_STACK: u32 = 0x4000;
 
 pub const STATE_MAGIC: u32 = 0x4B50_4F49; // "IOPK"
-pub const STATE_VERSION: u32 = 5;
+/// 6: serialize the built-in C library's `strtok` continuation pointer.
+pub const STATE_VERSION: u32 = 6;
 
-// Thread states / wait types (ps2sdk thbase.h).
+// Thread attributes, states and wait types (ps2sdk thbase.h).
+const TH_NO_FILLSTACK: u32 = 0x0010_0000;
+const TH_CLEAR_STACK: u32 = 0x0020_0000;
+/// The smallest stack a thread can have. The hardware refuses 300 bytes;
+/// the register context of a thread that has not run yet takes 0x130.
+const MIN_STACK: u32 = 0x130;
+/// Bytes of a thread's register context.
+const CONTEXT_SIZE: u32 = 0x98;
 pub const THS_RUN: u32 = 0x01;
 pub const THS_READY: u32 = 0x02;
 pub const THS_WAIT: u32 = 0x04;
@@ -187,6 +195,9 @@ pub const KE_LIBRARY_NOTFOUND: i32 = -213;
 pub const KE_NO_MEMORY: i32 = -400;
 pub const KE_ILLEGAL_ENTRY: i32 = -402;
 pub const KE_ILLEGAL_PRIORITY: i32 = -403;
+pub const KE_ILLEGAL_ATTR: i32 = -401;
+pub const KE_ILLEGAL_STACKSIZE: i32 = -404;
+pub const KE_ILLEGAL_THID: i32 = -406;
 pub const KE_UNKNOWN_THID: i32 = -407;
 pub const KE_UNKNOWN_SEMID: i32 = -408;
 pub const KE_UNKNOWN_EVFID: i32 = -409;
@@ -965,6 +976,8 @@ snap_struct!(Ks {
 pub struct IopKernel {
     pub iop: RealIop,
     pub k: Ks,
+    /// Continuation pointer for the C library's process-global strtok.
+    strtok_cursor: u32,
     card_service: card_rpc::Service,
     /// Per port: a card answered a get-info call since it was inserted
     /// (libmc reports a newly seen card once).
@@ -974,6 +987,13 @@ pub struct IopKernel {
     next_due: u64,
     /// Recent kernel events (report only, not machine state).
     pub log: VecDeque<String>,
+    /// Bytes written through FILEIO descriptors 1 and 2. Host observation,
+    /// intentionally excluded from savestates.
+    pub stdout: Vec<u8>,
+    /// Files supplied by the headless runner, keyed by lowercase `host:` path.
+    pub host_files: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Open FILEIO descriptors backed by `host_files`.
+    pub host_fds: std::collections::BTreeMap<u32, String>,
     /// Unknown / unimplemented calls by (library, function) with counts
     /// (report only).
     pub missing: std::collections::BTreeMap<(String, u32), u64>,
@@ -988,10 +1008,14 @@ impl Clone for IopKernel {
         IopKernel {
             iop: self.iop.clone(),
             k: self.k.clone(),
+            strtok_cursor: self.strtok_cursor,
             card_service: self.card_service.clone(),
             card_known: self.card_known,
             next_due: self.next_due,
             log: self.log.clone(),
+            stdout: self.stdout.clone(),
+            host_files: self.host_files.clone(),
+            host_fds: self.host_fds.clone(),
             missing: self.missing.clone(),
             trace: self.trace,
             tty: self.tty,
@@ -1021,10 +1045,14 @@ impl IopKernel {
         let mut k = IopKernel {
             iop: RealIop::new(),
             k: Ks::default(),
+            strtok_cursor: 0,
             card_service: Default::default(),
             card_known: [false; 2],
             next_due: u64::MAX,
             log: VecDeque::new(),
+            stdout: Vec::new(),
+            host_files: Default::default(),
+            host_fds: Default::default(),
             missing: Default::default(),
             trace: std::env::var_os("PS2_IOPTRACE").is_some(),
             tty: std::env::var_os("PS2_IOPTTY").is_some(),
@@ -1037,6 +1065,7 @@ impl IopKernel {
     fn boot(&mut self) {
         self.card_service = Default::default();
         self.card_known = [false; 2];
+        self.host_fds.clear();
         let keep = (
             std::mem::take(&mut self.k.reboots),
             std::mem::take(&mut self.k.ioprp),
@@ -1164,7 +1193,7 @@ impl IopKernel {
         if size == 0 || size > HEAP_END - HEAP_BASE {
             return 0;
         }
-        let size = size.div_ceil(MEM_UNIT) * MEM_UNIT;
+        let size = size.saturating_add(MEM_UNIT - 1) / MEM_UNIT * MEM_UNIT;
         let fits = |k: &Ks, a: u32| {
             a >= HEAP_BASE
                 && a + size <= HEAP_END
@@ -1409,13 +1438,29 @@ impl IopKernel {
         if !(1..=126).contains(&prio) {
             return Err(KE_ILLEGAL_PRIORITY);
         }
-        if entry == 0 {
+        if entry & 3 != 0 {
             return Err(KE_ILLEGAL_ENTRY);
         }
-        let ss = stack_size.max(0x200).div_ceil(16) * 16;
+        if stack_size < MIN_STACK {
+            return Err(KE_ILLEGAL_STACKSIZE);
+        }
+        // Stack initialization flags are consumed below, before module arguments.
+        if attr & !(0x0300_0008 | TH_NO_FILLSTACK | TH_CLEAR_STACK) != 0 {
+            return Err(KE_ILLEGAL_ATTR);
+        }
+        let ss = stack_size.max(0x200).saturating_add(15) / 16 * 16;
         let stack = self.alloc(1, ss, 0);
         if stack == 0 {
             return Err(KE_NO_MEMORY);
+        }
+        // Fill only the requested stack, before the loader installs argv.
+        // Assume an all-ones watermark for normal stacks. A fresh stack
+        // backed by zeroed RAM can make a driver's first run fail.
+        let bytes = &mut self.iop.hw.ram[stack as usize..(stack + ss) as usize];
+        if attr & TH_CLEAR_STACK != 0 {
+            bytes.fill(0);
+        } else if attr & TH_NO_FILLSTACK == 0 {
+            bytes.fill(0xFF);
         }
         let id = self.new_id();
         self.k.threads.push(Thread {
@@ -1427,7 +1472,9 @@ impl IopKernel {
             stack_size: ss,
             gp,
             init_prio: prio,
-            prio,
+            // A dormant IOP thread has no current scheduling priority yet;
+            // StartThread installs init_prio when it enters the ready queue.
+            prio: 0,
             status: THS_DORMANT,
             ..Default::default()
         });
@@ -1454,6 +1501,24 @@ impl IopKernel {
         t.wakeups = 0;
         t.frames.clear();
         self.make_ready(i);
+    }
+
+    /// A thread starts by loading its registers from a context right below
+    /// its stack pointer, which stays there: the frames of its first
+    /// functions lie on zeroes and these values, not on the fill pattern.
+    /// FMOD's thread (Cold Fear) takes a variable from there that it never
+    /// set and needs it to be zero.
+    pub(crate) fn lay_context(&mut self, i: usize) {
+        let x = &self.k.threads[i].ctx;
+        let g = x.gpr;
+        let pc = x.pc;
+        let at = g[29] - CONTEXT_SIZE;
+        for o in (0..CONTEXT_SIZE).step_by(4) { self.w32(at + o, 0); }
+        // Its kind of save, A0 and A1, GP, SP, FP and RA, Status and PC.
+        for (o, v) in [(0, !1), (0x10, g[4]), (0x14, g[5]), (0x70, g[28]), (0x74, g[29]),
+            (0x78, g[30]), (0x7C, g[31]), (0x88, 0x404), (0x8C, pc)] {
+            self.w32(at + o, v);
+        }
     }
 
     /// The current thread ends (ExitThread / return from its entry).
@@ -1706,9 +1771,31 @@ impl IopKernel {
 
     /// Services a trap address; false when `pc` is not one.
     fn trap(&mut self, ctx: &mut IopCtx) -> bool {
-        let pc = self.iop.cpu.pc & 0x1FFF_FFFF;
-        if pc >= TRAP_END || self.iop.cpu.in_delay {
+        let mut pc = self.iop.cpu.pc & 0x1FFF_FFFF;
+        if self.iop.cpu.in_delay {
             return false;
+        }
+        let mut return_pc = None;
+        if pc >= TRAP_END {
+            // A linked HLE import replaces JR RA with J to a trap. If the
+            // caller loaded RA in its delay slot, the original JR would
+            // sample the link before the load lands. Preserve that return
+            // PC while letting the load update the guest register.
+            if self.iop.cpu.load_reg != 31 || pc & 3 != 0 || pc >= self.iop.hw.ram.len() as u32
+                || self.iop.hw.intc.pending()
+            {
+                return false;
+            }
+            let jump = self.r32(pc);
+            let target = (jump & 0x03FF_FFFF) << 2;
+            if jump >> 26 != 2 || !(TRAP_BASE..UNRES_BASE).contains(&target)
+                || self.r32(pc + 4) >> 16 != 0x2400
+            {
+                return false;
+            }
+            return_pc = Some(self.iop.cpu.gpr[31]);
+            pc = target;
+            self.iop.cpu.cycles += 2 * aruanps2_iop::BASE_CYCLES as u64;
         }
         {
             let c = &mut self.iop.cpu;
@@ -1736,7 +1823,7 @@ impl IopKernel {
                 let lib = ((p - TRAP_BASE) / TRAP_LIB_STRIDE) as usize;
                 let fno = (p - TRAP_BASE) % TRAP_LIB_STRIDE / 4;
                 self.k.calls += 1;
-                let ra = self.iop.cpu.gpr[31];
+                let ra = return_pc.unwrap_or(self.iop.cpu.gpr[31]);
                 self.iop.cpu.jump_to(ra);
                 self.call(lib, fno, ctx);
             }
@@ -1902,6 +1989,21 @@ impl IopKernel {
 }
 
 impl IopSide for IopKernel {
+    fn take_stdout(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.stdout)
+    }
+    fn mount_host_file(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let path = path.trim().to_ascii_lowercase();
+        if !path.starts_with("host:") {
+            return Err(format!("host file path must start with `host:`: {path}"));
+        }
+        self.host_files.insert(path, bytes);
+        Ok(())
+    }
+    fn run_iop_module(&mut self, bytes: &[u8], path: &str, args: &[u8]) -> Result<(), String> {
+        self.load_and_start_for_runner(bytes, path, args)
+            .map_err(|e| format!("{path}: IOP module load/start error {e}"))
+    }
     #[cfg(feature="observe")]
     fn observed_pc(&self) -> Option<u32> { Some(self.iop.cpu.pc) }
     #[cfg(target_arch="x86_64")]
@@ -2027,6 +2129,7 @@ impl IopSide for IopKernel {
         self.k.put(w);
         self.card_service.put(w);
         self.card_known.put(w);
+        w.u32(self.strtok_cursor);
     }
 
     fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -2050,6 +2153,7 @@ impl IopSide for IopKernel {
         n.k = Ks::get(r)?;
         if version >= 3 { n.card_service = card_rpc::Service::get(r)?; }
         if version >= 4 { n.card_known = <[bool; 2]>::get(r)?; }
+        if version >= 6 { n.strtok_cursor = r.u32()?; }
         n.refresh_deadline();
         n.trace = self.trace;
         n.tty = self.tty;

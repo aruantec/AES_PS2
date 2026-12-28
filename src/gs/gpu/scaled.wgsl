@@ -122,9 +122,12 @@ fn tri_z(w: W3) -> u32 {
     let c = vz(2u);
     if a == b && b == c { return a; }
     let low = min(a, min(b, c));
-    if w.area <= 2147483647li {
-        let n = w.w0 * i64(u64(a - low)) + w.w1 * i64(u64(b - low)) + w.w2 * i64(u64(c - low));
-        return low + quot(n, i32(w.area));
+    // Every weight is a multiple of the square of what k and 16 share.
+    let sh = 2u * min(countTrailingZeros(g_k), 4u);
+    let area = w.area >> sh;
+    if area <= 2147483647li {
+        let n = (w.w0 >> sh) * i64(u64(a - low)) + (w.w1 >> sh) * i64(u64(b - low)) + (w.w2 >> sh) * i64(u64(c - low));
+        return low + quot(n, i32(area));
     }
     let v = vec3<f32>(f32(w.w0), f32(w.w1), f32(w.w2)) / f32(w.area);
     return low + u32(dot(v, vec3<f32>(f32(a - low), f32(b - low), f32(c - low))));
@@ -159,6 +162,7 @@ fn tri_attr(w: W3) -> Attr {
     return a;
 }
 
+//<writes
 var<workgroup> found: array<atomic<u32>, 64>;
 
 // Whether a primitive may touch the group: `lo` and `hi` are its first and
@@ -243,3 +247,4 @@ fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2
         }
     }
 }
+//>writes
