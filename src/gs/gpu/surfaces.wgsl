@@ -15,6 +15,14 @@ fn unpack_tiles(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_i
     cluts[opw(14u) + (pw(3u) >> 10u) - 1u + i] = fetch(m & 65535u, m >> 16u, x, y, 0u);
 }
 
+// These paths shade directly without paint(). Select the primitive context
+// only after covers has selected P and the sample has survived coverage.
+fn surface_covers(pi: u32, x: u32, y: u32, pixel: vec2<u32>, rect: bool, fill: bool) -> bool {
+    if !covers(pi, x, y, pixel, rect, fill) { return false; }
+    C = pw(1u) * CW;
+    return true;
+}
+
 struct SurfaceVertex {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
@@ -52,7 +60,7 @@ fn surface_fragment(f: SurfaceVertex) -> Layer {
     setup(true,k);
     let xy = vec2<u32>(f.pos.xy);
     let pixel = xy / k;
-    if !covers(f.id,xy.x,xy.y,pixel,false,false) { discard; }
+    if !surface_covers(f.id,xy.x,xy.y,pixel,false,false) { discard; }
     let w = g_w;
     let z = layer_depth(tri_z(w));
     let a = tri_attr(w);
@@ -109,7 +117,7 @@ fn indexed_fragment(f: SurfaceVertex) -> Layer {
     let k = opw(1u);
     setup(true,k);
     let xy = vec2<u32>(f.pos.xy);
-    if !covers(f.id,xy.x,xy.y,xy/k,false,false) { discard; }
+    if !surface_covers(f.id,xy.x,xy.y,xy/k,false,false) { discard; }
     let w = g_w;
     let z = layer_depth(tri_z(w));
     return layer_pixel(indexed_color(w), z);
@@ -147,7 +155,7 @@ fn ordered_tiles(@builtin(workgroup_id) g: vec3<u32>, @builtin(num_workgroups) n
         let item = bins[start+m];
         if q.x < ((item >> 20u) & 7u) || q.x > ((item >> 26u) & 7u)
             || q.y < ((item >> 23u) & 7u) || q.y > (item >> 29u) { continue; }
-        if !covers(item & 0xfffffu, xy.x, xy.y, p, false, false) { continue; }
+        if !surface_covers(item & 0xfffffu, xy.x, xy.y, p, false, false) { continue; }
         if !have_depth { depth = atomicLoad(&him[depth_at]); have_depth = true; }
         let test = cw(34u);
         let z = min(tri_z(g_w),0xffffffu);
@@ -237,7 +245,7 @@ fn strip_pixels(@builtin(workgroup_id) g:vec3<u32>, @builtin(num_workgroups) n:v
     let p=vec2<u32>(at&65535u,at>>16u)*8u + vec2<u32>(q%8u,q/8u);
     let xy=p*k+vec2<u32>(j%k,j/k);
     setup(true,k);
-    if !covers(bins[opw(0u)],xy.x,xy.y,p,true,true) { return; }
+    if !surface_covers(bins[opw(0u)],xy.x,xy.y,p,true,true) { return; }
     let u=rect_axis(g_pos.x,i32(k),vx(0u),vx(1u),vu(0u),vu(1u),true,false);
     let v=rect_axis(g_pos.y,i32(k),vy(0u),vy(1u),vv(0u),vv(1u),true,false);
     let color=texel_at(0u,u>>4u,v>>4u) | (cw(35u)<<31u);
