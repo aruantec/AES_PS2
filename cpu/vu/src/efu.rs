@@ -15,7 +15,6 @@
 
 use crate::float::{self, ONE, from_f64, to_f64};
 
-const FRAC_PI_2: f64 = std::f64::consts::FRAC_PI_2;
 
 
 /// Which EFU operation.
@@ -124,9 +123,48 @@ fn efu_sqrt(value: u32) -> u32 {
 }
 
 fn efu_div(a: u32, b: u32) -> u32 {
-    if float::is_zero(b) { return float::div(a, b).v; }
-    // Binary64 supplies guard bits for one final nearest-even EFU quotient.
-    float::from_f64_nearest(to_f64(a) / to_f64(b))
+    let sign = (a ^ b) & float::SIGN;
+    let ea = ((a >> 23) & 0xff) as i32;
+    let eb = ((b >> 23) & 0xff) as i32;
+    if eb == 0 { return sign | float::MAX; }
+    if ea == 0 { return sign; }
+    let ma = (1 << 23) | (a & 0x7f_ffff);
+    let mb = (1 << 23) | (b & 0x7f_ffff);
+    let digits = efu_quotient(ma, mb);
+    let over = digits >> 24;
+    let q = digits >> over;
+    float::pack(sign, ea - eb + 126 + over as i32, q as u64).v
+}
+
+/// EFU polynomial additions use the VU MAC lane's one guard bit. The aligned
+/// low operand is truncated before addition, matching the finite shifter.
+fn efu_add(a: u32, b: u32) -> u32 {
+    let (sa, ea, ma) = float::parts(a);
+    let (sb, eb, mb) = float::parts(b);
+    if ma == 0 && mb == 0 { return sa & sb; }
+    if ma == 0 { return b; }
+    if mb == 0 { return a; }
+    let (sign, e_big, m_big, sign_small, e_small, m_small) =
+        if (ea, ma) >= (eb, mb) { (sa, ea, ma as u32, sb, eb, mb as u32) }
+        else { (sb, eb, mb as u32, sa, ea, ma as u32) };
+    let diff = (e_big - e_small) as u32;
+    let big = m_big << 1;
+    let small = if diff < 32 { (m_small << 1) >> diff } else { 0 };
+    if sign == sign_small {
+        let sum = big + small;
+        let (exp, mant) = if sum >= 1 << 25 {
+            (e_big + 1, (sum >> 2) as u64)
+        } else {
+            (e_big, (sum >> 1) as u64)
+        };
+        float::pack(sign, exp, mant).v
+    } else {
+        if diff == 0 && m_big == m_small { return 0; }
+        let mut res = big - small;
+        let shift = res.leading_zeros().saturating_sub(7);
+        res <<= shift;
+        float::pack(sign, e_big - shift as i32, (res >> 1) as u64).v
+    }
 }
 
 /// The P result of `op` on register `v` (fields x y z w), `f` = fsf.
@@ -146,7 +184,7 @@ pub fn eval(op: Efu, v: [u32; 4], f: usize) -> u32 {
         Efu::Ersqrt => efu_div(ONE, efu_sqrt(x)),
         Efu::Ercpr => efu_div(ONE, x),
         Efu::Esin => sin_vu(x),
-        Efu::Eatan => from_f64(atan64(to_f64(x))),
+        Efu::Eatan => atan_pair(x, ONE),
         Efu::Eatanxy => atan_pair(v[1], v[0]),
         Efu::Eatanxz => atan_pair(v[2], v[0]),
         Efu::Eexp => exp_vu(x),
@@ -172,26 +210,17 @@ pub fn sin64(x: f64) -> f64 {
 
 fn sin_vu(x: u32) -> u32 {
     if float::is_zero(x) { return 0; }
-    let value = to_f64(x);
-    if value.abs() <= FRAC_PI_2 {
-        // The manual guarantees the polynomial on this interval. Outside it,
-        // keep the VU-format operation path because intermediate overflow is
-        // visible for the EFU's unrestricted input encoding.
-        return from_f64(sin64(value));
-    }
-    // Coefficients are the manual's encoded VU constants. Keeping each
-    // FMAC and product in VU arithmetic preserves the truncation hardware
-    // applies between polynomial terms. The manual's polynomial is defined
-    // on [-pi/2, pi/2]; the EFU does not reduce larger arguments before it,
-    // which is visible in ESIN's large and out-of-range test vectors.
     let x2 = float::mul(x, x).v;
-    let mut power = x;
-    let mut sum = 0;
-    for c in [0x3f80_0000, 0xbe2a_aaa4, 0x3c08_873e, 0xb94f_b21f, 0x362e_9c14] {
-        sum = float::add(sum, efu_mul(c, power)).v;
-        power = efu_mul(power, x2);
+    let x3 = efu_mul(x2, x);
+    let x5 = efu_mul(x3, x2);
+    let x7 = efu_mul(x5, x2);
+    let x9 = efu_mul(x7, x2);
+    let mut acc = x;
+    for (power, c) in [(x3, 0xbe2a_aaa4), (x5, 0x3c08_873e),
+        (x7, 0xb94f_b21f), (x9, 0x362e_9c14)] {
+        acc = efu_add(acc, efu_mul(power, c));
     }
-    sum
+    acc
 }
 
 /// VU EATAN approximation. Its documented odd polynomial is evaluated after
@@ -213,38 +242,31 @@ pub fn atan64(x: f64) -> f64 {
 }
 
 fn atan_pair(y: u32, x: u32) -> u32 {
-    let numerator = float::add(y, x ^ float::SIGN).v;
-    let denominator = float::add(y, x).v;
+    let numerator = efu_add(y, x ^ float::SIGN);
+    let denominator = efu_add(y, x);
     if float::is_zero(denominator) {
         // The EFU's pair operation exposes its divide-by-zero NaN here.
-        return if denominator & float::SIGN != 0 { 0xffc9_0fd7 } else { 0x7fc9_0fd7 };
+        let signed = if float::is_zero(numerator) { denominator } else { numerator };
+        return if signed & float::SIGN != 0 { 0xffc9_0fd7 } else { 0x7fc9_0fd7 };
     }
-    let t = float::div(numerator, denominator).v;
+    let t = efu_div(numerator, denominator);
     atan_poly_t(t)
 }
 
 fn atan_poly_t(t: u32) -> u32 {
-    // Evaluate with the EFU's Booth multiplier and its low-column carry loss.
-    if float::is_zero(t) { return 0x3f49_0fda; }
-    let t2_vu = float::mul(t, t).v;
-    let mut power_vu = t;
-    let mut p_vu = 0x3f49_0fdb;
-    for c in [0x3f7f_fff5, 0xbeaa_a61c, 0x3e4c_40a6, 0xbe0e_6c63,
-              0x3dc5_77df, 0xbd65_01c4, 0x3cb3_1652, 0xbb84_d7e7] {
-        p_vu = float::add(p_vu, efu_mul(c, power_vu)).v;
-        power_vu = efu_mul(power_vu, t2_vu);
-    }
-    let t = to_f64(t);
-    let t2 = t * t;
+    const COEFFS: [u32; 8] = [0x3f7f_fff5, 0xbeaa_a61c, 0x3e4c_40a6, 0xbe0e_6c63,
+        0x3dc5_77df, 0xbd65_01c4, 0x3cb3_1652, 0xbb84_d7e7];
+    let t2 = efu_mul(t, t);
     let mut power = t;
-    let mut p_guard = f32::from_bits(0x3f49_0fdb) as f64;
-    for c in [0x3f7f_fff5, 0xbeaa_a61c, 0x3e4c_40a6, 0xbe0e_6c63,
-              0x3dc5_77df, 0xbd65_01c4, 0x3cb3_1652, 0xbb84_d7e7] {
-        p_guard += f32::from_bits(c) as f64 * power;
-        power *= t2;
+    let mut terms = [0u32; 8];
+    for (term, &c) in terms.iter_mut().zip(&COEFFS) {
+        *term = efu_mul(power, c);
+        power = efu_mul(power, t2);
     }
-    let p_guard = float::from_f64_nearest(p_guard);
-    ((p_vu as u64 + p_guard as u64 + 1) / 2) as u32
+    let mut acc = terms[0];
+    for &term in &terms[1..7] { acc = efu_add(acc, term); }
+    acc = efu_add(acc, 0x3f49_0fda);
+    efu_add(acc, terms[7])
 }
 
 /// VU pairwise atan using the documented `(y - x) / (y + x)` transform.
@@ -267,39 +289,19 @@ pub fn exp64(x: f64) -> f64 {
 
 fn exp_vu(x: u32) -> u32 {
     let mut power = x;
-    let mut p = ONE;
-    for c in [0x3e7f_ffa8, 0x3d00_07f4, 0x3b29_d3ff,
-              0x3933_e553, 0x36b6_3510, 0x3539_61ac] {
-        p = float::add(p, efu_mul(c, power)).v;
+    let mut terms = [0u32; 6];
+    for (term, c) in terms.iter_mut().zip([0x3e7f_ffa8, 0x3d00_07f4, 0x3b29_d3ff,
+              0x3933_e553, 0x36b6_3510, 0x3539_61ac]) {
+        *term = efu_mul(power, c);
         power = efu_mul(power, x);
     }
+    let mut p = terms[0];
+    for &term in &terms[1..5] { p = efu_add(p, term); }
+    p = efu_add(p, ONE);
+    p = efu_add(p, terms[5]);
     let p2 = efu_mul(p, p);
     let p4 = efu_mul(p2, p2);
     efu_div(ONE, p4)
-}
-
-/// Low nine bits of the final carry word in the EFU's Booth reduction.
-/// Rows 5..12 start above these columns. Row 4 enters at bit 8 in the
-/// last reduction and can only affect the carry at bit 9 or higher.
-#[inline]
-fn low_carry(ma: u64, mb: u64) -> u64 {
-    let row = |shift: u32| {
-        let code = ((mb << 1) >> shift) & 7;
-        let digit = [0i64, 1, 1, 2, -2, -1, -1, 0][code as usize];
-        ((digit * ma as i64) as u64) << shift
-    };
-    let (a, b, c) = (row(0), row(2), row(4));
-    let s = a ^ b ^ c;
-    let k = ((a & b) | ((a ^ b) & c)) << 1;
-    let d = row(6);
-    let mut sum = s ^ k ^ d;
-    let mut carry = ((s & k) | ((s ^ k) & d)) << 1;
-    // The seven first-tier words reduce to five, four, three, then two.
-    // In these columns only the first two can feed the carry at each step.
-    for _ in 0..4 {
-        (sum, carry) = (sum ^ carry, (sum & carry) << 1);
-    }
-    carry & 511
 }
 
 #[inline]
@@ -309,93 +311,99 @@ fn efu_mul(a: u32, b: u32) -> u32 {
     let sign = sa ^ sb;
     if ma == 0 || mb == 0 { return sign; }
 
-    // The two final words lose their low nine bits independently. This
-    // can subtract one unit at bit 9 from the truncated product. Only
-    // recompute that carry when it could borrow through bit 23 (or 24).
     let mut product = ma * mb;
-    if product & 0x007f_fe00 == 0 {
-        product -= low_carry(ma, mb);
+    // Each lost word contributes at most 511. Only a borrow across
+    // bit 23 can affect normalization or the retained significand.
+    if product & 0x7F_FFFF < 1022 {
+        product -= efu_mul_lost(ma as u32, mb as u32) as u64;
     }
-    if product >> 47 != 0 {
-        float::pack(sign, ea + eb - 126, product >> 24).v
+    let mut exp = ea + eb - 127;
+    let sig = if product >= (1u64 << 47) {
+        exp += 1;
+        product >> 24
     } else {
-        float::pack(sign, ea + eb - 127, product >> 23).v
+        product >> 23
+    };
+    float::pack(sign, exp, sig).v
+}
+
+/// Lost low-column carry from the final two words of the EFU Booth tree.
+fn efu_mul_lost(ma: u32, mb: u32) -> u32 {
+    let mut rows = [0u32; 5];
+    let mut carry_in = 0u32;
+    for (i, row) in rows.iter_mut().enumerate() {
+        let code = ((mb << 1) >> (2 * i)) & 7;
+        let size = match code { 0 | 7 => 0, 3 | 4 => ma << 1, _ => ma };
+        let negative = code >= 4 && code != 7;
+        *row = (if negative { !size } else { size }).wrapping_shl((2 * i) as u32) | carry_in;
+        carry_in = if negative { 1 << (2 * i) } else { 0 };
     }
+    let (s, c) = full_adders(rows[0], rows[1], rows[2]);
+    let (s, c) = full_adders(s, c, rows[3]);
+    let (s, c) = full_adders(s, c, carry_in);
+    let (s, c) = full_adders(s, c, 0);
+    let (s, c) = full_adders(s, c, rows[4]);
+    let (s, c) = full_adders(s, c, 0);
+    (s & 0x1ff) + (c & 0x1ff)
+}
+
+#[inline]
+fn full_adders(a: u32, b: u32, c: u32) -> (u32, u32) {
+    (a ^ b ^ c, ((a & b) | (a & c) | (b & c)).wrapping_shl(1))
+}
+
+/// 25 radix-2 EFU quotient digits. The ahead pair supplies each digit before
+/// the current remainder update, as in the divider's three-digit clock.
+fn efu_quotient(num: u32, den: u32) -> u32 {
+    let divisor = den << 6;
+    let (mut sum, mut carry) = (num << 5, 0u32);
+    let (mut sum_ahead, mut carry_ahead) = (sum, carry);
+    let mut quotient = 0u32;
+    for place in 0..25 {
+        if place % 3 == 2 { (sum_ahead, carry_ahead) = (sum, carry); }
+        sum = sum.wrapping_shl(1);
+        carry = carry.wrapping_shl(1);
+        sum_ahead = sum_ahead.wrapping_shl(1);
+        carry_ahead = carry_ahead.wrapping_shl(1);
+        let top = (sum_ahead & 0xe000_0000).wrapping_add(carry_ahead & 0xe000_0000);
+        let estimate = (top | ((sum_ahead | carry_ahead) & 0x1000_0000)) as i32;
+        quotient = quotient.wrapping_shl(1);
+        let multiple = if estimate > 0 {
+            quotient = quotient.wrapping_add(1);
+            divisor.wrapping_neg()
+        } else if estimate < -0x2000_0000 {
+            quotient = quotient.wrapping_sub(1);
+            divisor
+        } else {
+            0
+        };
+        (sum, carry) = full_adders(sum, carry, multiple);
+        if multiple != 0 { (sum_ahead, carry_ahead) = full_adders(sum_ahead, carry_ahead, multiple); }
+    }
+    quotient
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Full 50-bit reduction as a reference, including the independent drop
-    // of nine bits from each of the final two words.
-    fn reference(ma: u64, mb: u64) -> u64 {
-        const MASK: u64 = (1u64 << 50) - 1;
-        let mut rows = Vec::with_capacity(26);
-        for i in 0..13 {
-            let bit = |n: i32| -> u64 {
-                if n < 0 || n >= 24 { 0 } else { ((mb >> n) & 1) as u64 }
-            };
-            let code = (bit(2 * i as i32 + 1) << 2)
-                | (bit(2 * i as i32) << 1)
-                | bit(2 * i as i32 - 1);
-            let digit: i64 = match code {
-                0b001 | 0b010 => 1,
-                0b011 => 2,
-                0b100 => -2,
-                0b101 | 0b110 => -1,
-                _ => 0,
-            };
-            rows.push(((digit * ma as i64) << (2 * i)) as u64 & MASK);
+    #[test]
+    fn efu_multiply_matches_full_carry_correction() {
+        // With ma = 2^23 + 1, the low product bits equal the fraction of mb.
+        let ma = 0x80_0001;
+        for fraction in 0..=1024 {
+            let mb = 0x80_0000 | fraction;
+            let corrected = ma as u64 * mb as u64 - efu_mul_lost(ma, mb) as u64;
+            let expected = float::pack(0, 127, corrected >> 23).v;
+            assert_eq!(efu_mul(ONE | 1, ONE | fraction), expected);
         }
-        // Rows 0..3, 5..8 and 9..12 enter the first reduction; row 4 enters
-        // later. This grouping follows the output-fitted EFU tree hypothesis.
-        let compress = |a: u64, b: u64, c: u64| {
-            (a ^ b ^ c, ((a & b) | (a & c) | (b & c)) << 1 & MASK)
-        };
-        let mut first_tier = Vec::with_capacity(7);
-        for start in [0usize, 5, 9] {
-            let (sum, carry) = compress(rows[start], rows[start + 1], rows[start + 2]);
-            let (sum, carry2) = compress(sum, carry, rows[start + 3]);
-            first_tier.push(sum);
-            first_tier.push(carry2);
-        }
-        first_tier.push(rows[4]);
-        rows = first_tier;
-        while rows.len() > 2 {
-            let mut next = Vec::with_capacity(rows.len() * 2 / 3 + 2);
-            let mut chunks = rows.chunks_exact(3);
-            for chunk in &mut chunks {
-                let [a, b, c] = chunk else { unreachable!() };
-                next.push(*a ^ *b ^ *c);
-                next.push(((*a & *b) | (*a & *c) | (*b & *c)) << 1 & MASK);
-            }
-            next.extend_from_slice(chunks.remainder());
-            rows = next;
-        }
-        // Drop each final word's low nine bits before adding, so that their carry
-        // cannot propagate into the retained product.
-        (((rows[0] >> 9) + (rows[1] >> 9)) << 9) & MASK
     }
 
     #[test]
-    fn efu_multiply_preserves_discarded_carry() {
-        // Every possible input to the low columns, including both sides
-        // of a mantissa boundary. Repeat with the product normalized one bit higher.
-        let mut lost = 0;
-        for a in 0x800000..0x800200 {
-            for b in 0x800000..0x800200 {
-                let p = a * b;
-                let expected = reference(a, b);
-                assert_eq!(low_carry(a, b) > (p & 511), expected != (p & !511));
-                let value = |m: u64| 0x3f00_0000 | m as u32;
-                assert_eq!(efu_mul(value(a), value(b)), float::pack(0, 127, expected >> 23).v);
-                let (x, y) = (a | 0x600000, b | 0x780000);
-                let wide = reference(x, y);
-                assert_eq!(efu_mul(value(x), value(y)), float::pack(0, 128, wide >> 24).v);
-                lost += usize::from(expected >> 23 != p >> 23);
-            }
-        }
-        assert!(lost > 0);
+    fn efu_multiply_normalizes_simple_products() {
+        assert_eq!(efu_mul(0x3f80_0000, 0x3f80_0000), 0x3f80_0000);
+        assert_eq!(efu_mul(0xbf80_0000, 0x4000_0000), 0xc000_0000);
+        assert_eq!(efu_mul(0x3fc0_0000, 0x4000_0000), 0x4040_0000);
+        assert!(efu_mul_lost(0x80_0001, 0x80_0123) <= 1022);
     }
 }

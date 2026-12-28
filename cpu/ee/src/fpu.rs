@@ -28,40 +28,40 @@ fn nearest_ee_result(v: f64) -> u32 {
 }
 
 fn ee_div(a: u32, b: u32) -> float::Div {
-    let mut result = float::div(a, b);
-    if !result.invalid && !result.div0
-        && (a & 0x7F80_0000) != 0x7F80_0000
-        && (b & 0x7F80_0000) != 0x7F80_0000
-    {
-        // EE FDIV rounds its finite quotient to the nearest single result;
-        // the VU divider keeps its separate truncating behavior.
-        result.v = nearest_ee_result(float::to_f64(a) / float::to_f64(b));
+    const EXP: u32 = 0x7F80_0000;
+    if float::is_zero(b) || a & EXP == EXP || b & EXP == EXP {
+        return float::div(a, b);
     }
-    result
+    float::Div {
+        v: nearest_ee_result(float::to_f64(a) / float::to_f64(b)),
+        invalid: false,
+        div0: false,
+    }
 }
 
 fn ee_rsqrt(a: u32, b: u32) -> float::Div {
-    let mut result = float::rsqrt(a, b);
-    if !result.invalid && !result.div0 && (a & 0x7F80_0000) != 0x7F80_0000 {
-        let exact_root = float::to_f64(b & !SIGN).sqrt();
+    if b & SIGN == 0 && !float::is_zero(b) && a & 0x7F80_0000 != 0x7F80_0000 {
+        let exact_root = float::to_f64(b).sqrt();
         let root = nearest_ee_result(exact_root);
-        if float::to_f64(root) == exact_root || root & 0x007F_FFFF == 0 {
-            // Exact roots, and roots rounded onto a power-of-two boundary,
-            // feed the EE divider's rounded quotient path.
-            result.v = nearest_ee_result(float::to_f64(a) / float::to_f64(root));
+        let rounded = float::to_f64(root);
+        // Exact roots and roots rounded onto a power of two use EE rounding.
+        if rounded == exact_root || root & 0x007F_FFFF == 0 {
+            return float::Div {
+                v: nearest_ee_result(float::to_f64(a) / rounded),
+                invalid: false,
+                div0: false,
+            };
         }
     }
-    result
+    float::rsqrt(a, b)
 }
 
 fn ee_sqrt(b: u32) -> float::Div {
-    let mut result = float::sqrt(b);
-    if !float::is_zero(b) {
-        // EE SQRT rounds finite roots to single precision; the VU helper
-        // intentionally retains its truncating behavior.
-        result.v = nearest_ee_result(float::to_f64(b & !SIGN).sqrt());
+    float::Div {
+        v: nearest_ee_result(float::to_f64(b & !SIGN).sqrt()),
+        invalid: b & SIGN != 0 && !float::is_zero(b),
+        div0: false,
     }
-    result
 }
 
 fn ee_mul(a: u32, b: u32) -> FRes {

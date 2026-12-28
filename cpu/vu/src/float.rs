@@ -324,9 +324,11 @@ pub fn div(a: u32, b: u32) -> Div {
             div0: false,
         };
     }
-    let q = (ma << 26) / mb;
-    let p = 63 - q.leading_zeros() as i32;
-    let v = pack(s, ea - eb + 127 + (p - 26), q >> (p - 23)).v;
+    // Normalized mantissas give a ratio in (0.5, 2). Choose the
+    // shift before division so the truncated quotient has 24 bits.
+    let adjust = u32::from(ma < mb);
+    let q = (ma << (23 + adjust)) / mb;
+    let v = pack(s, ea - eb + 127 - adjust as i32, q).v;
     Div {
         v,
         invalid: false,
