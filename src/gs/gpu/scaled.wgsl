@@ -200,7 +200,9 @@ fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2
     // Short lists cost less to test in place than to clear, atomically
     // fill and synchronize a 2048-bit workgroup mask. At 8x a group
     // shares one native pixel, so the packed bounds reject entire waves.
-    if rect || ln <= 6u {
+    // Broad and Rect set step. Keep their traversal independent of list length
+    // so the compiler can omit the shared mask and barriers for both kernels.
+    if step || ln <= 6u {
         let q = pixel & vec2<u32>(7u);
         for (var i = 0u; i < ln; i++) {
             let item = bins[ls + i];
