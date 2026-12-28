@@ -249,6 +249,10 @@ fn fetch(bp: u32, bw: u32, x: u32, y: u32, j: u32) -> u32 {
         let l = locate(psm, bp, bw, x, y);
         raw = (atomicLoad(&nat[l.w + ((place >> 24u) & 31u) * 0x100000u]) >> l.sh) & l.mask;
     } else {
+        if psm == 0x14u {
+            let n = addr4(bp, bw, x, y);
+            return clut_lookup((ld(n >> 3u, j) >> ((n & 7u) * 4u)) & 15u);
+        }
         raw = read_pixel(psm, bp, bw, x, y, j);
     }
     switch psm {
@@ -663,7 +667,11 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     let fbw = cw(37u);
     var dst = 0u;
     if (attr & 8u) != 0u || cw(39u) != 0u || fb_is24(fpsm) || (te & 0x4001u) != 0u {
-        dst = read_pixel(fpsm, fbp, fbw, ux, uy, j);
+        if fpsm == 0u {
+            dst = ld(addr32(fbp, fbw, ux, uy, 0u), j);
+        } else {
+            dst = read_pixel(fpsm, fbp, fbw, ux, uy, j);
+        }
     }
     let is16 = fb_is16(fpsm);
     let is24 = fb_is24(fpsm);
@@ -731,7 +739,11 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
         }
         v = (nw & ~m) | (dst & m);
     }
-    write_pixel(fpsm, fbp, fbw, ux, uy, v, j);
+    if fpsm == 0u {
+        st(addr32(fbp, fbw, ux, uy, 0u), j, 0xFFFFFFFFu, v);
+    } else {
+        write_pixel(fpsm, fbp, fbw, ux, uy, v, j);
+    }
 }
 //>writes
 
