@@ -251,6 +251,7 @@ fn walk(ls: u32, ln: u32, li: u32, x: u32, y: u32, pixel: vec2<u32>, first: vec2
 }
 //>writes
 
+//<scaled8
 // With 8x scaled-only tiles, each 64-lane subtile owns one native pixel.
 // Keep the scale literal through setup, address calculations and shading.
 @compute @workgroup_size(64)
@@ -273,3 +274,4 @@ fn broad8(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec
     let group = (wg.x + wg.y * nw.x) * 4u + (li >> 6u);
     draw_subtile(group, li & 63u, false, true, 0u, true, 8u);
 }
+//>scaled8

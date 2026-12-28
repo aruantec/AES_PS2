@@ -860,6 +860,9 @@ impl Recorder {
         let i = s.head[0] as usize;
         if self.canvas.styles.len() <= i { self.canvas.styles.resize(i + 1, None); }
         let c = &self.ctxs[i * CW..][..CW];
+        // Perspective-mapped coordinates still use the compute path until
+        // their interpolation matches the reference at high scale.
+        if (c[0] & 18) == 2 { return None; }
         let k = self.k;
         let style = (*self.canvas.styles[i].get_or_insert_with(|| if c[37] * 64 * k <= SIDE { style(c) } else { None }))?;
         let fixed = c[33] >> 4 & 3 == 2;
@@ -1215,10 +1218,16 @@ impl Recorder {
                 _ => (st.looks, st.count),
             };
             let mut tex = texture(&t, &c);
+            let native_quad = t.shape == 6 && tex == TEX_ANY && place >> 31 == 0;
             // The record of the sheet, or where the unpacked texture starts.
             let (mut leaf, mut at) = (0, 0);
             if tex != 0 && place >> 31 == 0 {
-                if let Some(l) = self.leaf(first, n, &c) {
+                if native_quad {
+                    // A render-target texture read directly from GS memory;
+                    // avoid carrying it from a sheet that may contain a
+                    // differently scaled copy.
+                    self.settle(Some(&texture_pages(&c)));
+                } else if let Some(l) = self.leaf(first, n, &c) {
                     tex = TEX_SHEET;
                     at = l.at;
                     leaf = self.canvas.number(Some(l.sheet));

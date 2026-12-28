@@ -37,6 +37,9 @@ var<private> g_k: u32;
 var<private> g_kk: u32;
 var<private> g_snapshot: bool;
 var<private> decoded: u32;
+// Canvas marks the specific magnified render-target sprites whose native
+// bilinear footprint must be sampled by every scaled fragment.
+var<private> magnified_rect: bool;
 
 fn ld(w: u32, j: u32) -> u32 {
     if g_hi {
@@ -342,7 +345,7 @@ fn taps_of(u: i32, v: i32) -> Taps {
     var x = uu >> 4u;
     var y = vv >> 4u;
     let fl = pw(3u);
-    if g_hi && (fl & 16u) != 0u {
+    if g_hi && ((fl & 16u) != 0u || magnified_rect) {
         step = i32(g_k);
         let s = 16 * step;
         // Positions in native 1/16 texels times k. A 1:1 anchored axis
@@ -1330,9 +1333,10 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
     if anchor && k > 1 {
         let base = pos / k;
         let sub = select(pos % k, k - 1 - pos % k, flip);
-        // Anchored axes have |delta| == extent, including flipped sprites.
-        let offset = base * 16 - origin;
-        let value = fold(uv + select(offset, -offset, flip));
+        // Keep the signed fixed-point interpolation here. The anchor flag
+        // guarantees a 1:1 mapping, but reversed endpoints and UV direction
+        // still determine the sign independently of the sample flip bit.
+        let value = fold(uv + divf32((base * 16 - origin) * delta, extent));
         return k * 16 * (value >> 4u) + 16 * sub + (value & 15);
     }
     let value = uv + divf32((pos * 16 - origin * k) * delta, extent * k);

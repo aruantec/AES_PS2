@@ -119,7 +119,7 @@ fn without(out: &mut String, text: &str, names: &[&str]) {
 fn canvas_src() -> String {
     let mut out = String::new();
     for text in [include_str!("draw.wgsl"), include_str!("scaled.wgsl")] {
-        without(&mut out, text, &["exact", "writes"]);
+        without(&mut out, text, &["exact", "writes", "scaled8"]);
     }
     let out = out
         .replace("read_write> nat: array<atomic<u32>>", "read> nat: array<u32>")
@@ -636,7 +636,6 @@ impl Core {
         ];
         progress::expect(kernels.iter().map(|k| k.2).sum::<f32>() + if hardware { 3.0 + 9.5 } else { 0.0 }
             + if rasterizer { canvas::Programs::weight() } else { 0.0 });
-        let (surfaces, canvas, triangles, [s0, s1, s2, s3, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
         let (surfaces, canvas, triangles, [s0, s1, s2, s3, rect8, draw8, broad8, k_rect, k_draw, k_broad, k_effect, k_clut, k_upload, k_copy, k_expand, k_reduce, k_fork,
             k_pcrtc, k_deint, k_resample, k_post]) = std::thread::scope(|s| {
             let programs = s.spawn(|| hardware.then(|| progress::make(3.0, || surfaces::Programs::new(&device,&draw_bgl,&draw_layout,&scaled_module,cache.as_ref()))));
@@ -1058,7 +1057,8 @@ impl GsGpu {
             targets: None,
             layer_epoch: 0,
             layers: std::env::var_os("ARUANPS2_NO_LAYERS").is_none(),
-            rasterize: true,
+            // Canvas can be disabled at runtime to compare the compute path.
+            rasterize: std::env::var_os("AES_PS2_NO_CANVAS").is_none(),
             op_words: Vec::new(),
             pics: [None, None],
             prev: None,
@@ -1306,7 +1306,7 @@ impl GsGpu {
     fn encode(&self, enc: &mut wgpu::CommandEncoder, ops: impl Iterator<Item=(Kernel,u32,u32,u32,u32)>) {
         let mut compute = None;
         let bind = self.bind.as_ref().expect("gs bind group");
-        let mut last: Option<Kernel> = None;
+        let mut last: Option<(Kernel, u32, bool)> = None;
         // The canvas stays open over the draws that follow each other.
         let mut canvas: Option<canvas::Open> = None;
         for (i, (kern, groups, scale, base, words)) in ops.enumerate() {

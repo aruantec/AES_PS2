@@ -693,11 +693,30 @@ fn quad_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
     return tile_corner(v, instance);
 }
 
-fn tile_uv(at: vec2<i32>, k: i32) -> vec3<i32> {
+fn sprite_fixed_axis(pos: i32, k: i32, origin: i32, end: i32, uv0: i32, uv1: i32, anchor: bool, flip: bool) -> i32 {
+    let native = divf32(pos, k);
+    let extent = abs(end - origin);
+    var value = uv0;
+    if extent != 0 {
+        let sign = select(1, -1, end < origin);
+        value += divf32((uv1 - uv0) * ((native * 16 - origin) * sign), extent);
+    }
+    value = fold(value);
+    if !anchor { return value * k; }
+    var sub = pos - native * k;
+    if flip { sub = k - 1 - sub; }
+    return k * 16 * (value >> 4u) + 16 * sub + (value & 15);
+}
+
+fn tile_uv(at: vec2<i32>, k: i32, magnified: bool) -> vec3<i32> {
     if (cw(0u) & 16u) == 0u { return tex_uv(6u, k, at.x, at.y, sprite_attr(k, at.x, at.y)); }
     let fl = pw(3u);
-    return vec3<i32>(rect_axis(at.x, k, vx(0u), vx(1u), vu(0u), vu(1u), (fl & 1u) != 0u, (fl & 4u) != 0u),
-        rect_axis(at.y, k, vy(0u), vy(1u), vv(0u), vv(1u), (fl & 2u) != 0u, (fl & 8u) != 0u), lod_of(0x3F800000u));
+    if magnified {
+        return vec3<i32>(rect_axis(at.x, k, vx(0u), vx(1u), vu(0u), vu(1u), false, false),
+            rect_axis(at.y, k, vy(0u), vy(1u), vv(0u), vv(1u), false, false), lod_of(0x3F800000u));
+    }
+    return vec3<i32>(sprite_fixed_axis(at.x, k, vx(0u), vx(1u), vu(0u), vu(1u), (fl & 1u) != 0u, (fl & 4u) != 0u),
+        sprite_fixed_axis(at.y, k, vy(0u), vy(1u), vv(0u), vv(1u), (fl & 2u) != 0u, (fl & 8u) != 0u), lod_of(0x3F800000u));
 }
 
 // Back to sixteenths of a native texel: a position tied to native pixels is
@@ -715,9 +734,19 @@ fn tile_color(f: Tile) -> vec4<i32> {
         C = pw(1u) * CW;
         setup(true, opw(1u));
         let k = i32(g_k);
+        magnified_rect = TEX == 2u && (cw(0u) & 24u) == 24u && (pw(3u) & 19u) == 0u && cw(18u) != 0u
+            && abs(vx(1u) - vx(0u)) >= 2 * abs(vu(1u) - vu(0u))
+            && abs(vy(1u) - vy(0u)) >= 2 * abs(vv(1u) - vv(0u));
         var at = vec2<i32>(f.pos.xy);
-        if (f.id.x >> 31u) != 0u { at = at / k * k; }
-        let uv = tile_uv(at, k);
+        if (f.id.x >> 31u) != 0u {
+            if !magnified_rect {
+                let native = at / k * k;
+                let anchor = pw(3u);
+                at.x = select(native.x, at.x, (anchor & 1u) != 0u);
+                at.y = select(native.y, at.y, (anchor & 2u) != 0u);
+            }
+        }
+        let uv = tile_uv(at, k, magnified_rect);
         if TEX == 1u {
             let fl = pw(3u);
             let native = vec2<i32>(native_axis(uv.x, k, (fl & 1u) != 0u), native_axis(uv.y, k, (fl & 2u) != 0u));
@@ -725,6 +754,7 @@ fn tile_color(f: Tile) -> vec4<i32> {
         } else {
             c = tint(sample(uv.x, uv.y, uv.z), c, f.look.x);
         }
+        magnified_rect = false;
     }
     return finish(c, f.look, bitcast<f32>(f.id.w));
 }

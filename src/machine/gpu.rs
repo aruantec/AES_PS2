@@ -205,13 +205,11 @@ impl Renderer for GpuRenderer {
 
 impl GpuRenderer {
     fn scan_out(&mut self, c: Crtc, y: u16, opts: &PresentOpts) -> bool {
-        // The position a frame was copied from says more than the window
-        // offset, which any later drawing leaves behind.
-        let copied = self.g.copy_phase(&c).filter(|_| c.interlaced() && c.field_mode());
-        let shift = !opts.field_offset && copied.unwrap_or_else(|| field_shift(self.previous, c, y));
-        self.previous = Some((c, y, shift));
-        let stabilize = c.interlaced() && c.field_mode() && !opts.field_offset;
-        self.g.present_field(&c, opts, shift, stabilize)
+        // Keep every field on the same vertical sampling grid. The
+        // inferred half-line phase shift moved the complete picture and
+        // caused visible crop/artifacts in scaled scanout.
+        self.previous = Some((c, y, false));
+        self.g.present_field(&c, opts, false, false)
     }
 
 }

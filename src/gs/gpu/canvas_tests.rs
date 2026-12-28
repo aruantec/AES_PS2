@@ -31,6 +31,7 @@ impl Both {
             eprintln!("canvas tests skipped: the adapter lacks a feature it needs");
             return None;
         }
+        canvas.rasterize = true;
         kernels.rasterize = false;
         canvas.set_scale(k);
         kernels.set_scale(k);
