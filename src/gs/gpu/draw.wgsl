@@ -693,22 +693,21 @@ fn shade(x: i32, y: i32, hx: u32, hy: u32, j: u32, a: Attr, uvl: vec3<i32>) {
     let blend = (attr & 8u) != 0u && !(cw(53u) != 0u && (c.w & 0x80) == 0);
     let al = cw(33u);
     var o = vec4<u32>(0u);
-    for (var i = 0; i < 3; i++) {
-        var v = c[i];
-        if blend {
-            v = blend_channel(al, c[i], d[i], c.w, d.w);
-        }
-        if cw(51u) != 0u && is16 {
-            let row = cw(47u + (hy & 3u));
-            let n = (row >> ((hx & 3u) * 4u)) & 15u;
-            v += bitcast<i32>(n << 28u) >> 28u;
-        }
-        if cw(52u) != 0u {
-            o[i] = u32(clamp(v, 0, 255));
-        } else {
-            o[i] = u32(v & 0xFF);
-        }
+    var rgb = c.xyz;
+    if blend {
+        let a = select(select(vec3<i32>(0), d.xyz, (al & 3u) == 1u), c.xyz, (al & 3u) == 0u);
+        let b = select(select(vec3<i32>(0), d.xyz, (al & 12u) == 4u), c.xyz, (al & 12u) == 0u);
+        let factor = select(select(i32(al >> 8u), d.w, (al & 48u) == 16u), c.w, (al & 48u) == 0u);
+        let add = select(select(vec3<i32>(0), d.xyz, (al & 192u) == 64u), c.xyz, (al & 192u) == 0u);
+        rgb = (((a - b) * factor) >> vec3<u32>(7u)) + add;
     }
+    if cw(51u) != 0u && is16 {
+        let row = cw(47u + (hy & 3u));
+        let n = (row >> ((hx & 3u) * 4u)) & 15u;
+        rgb += vec3<i32>(bitcast<i32>(n << 28u) >> 28u);
+    }
+    o = vec4<u32>(vec3<u32>(select(rgb & vec3<i32>(255),
+        clamp(rgb, vec3<i32>(0), vec3<i32>(255)), cw(52u) != 0u)), 0u);
     o.w = u32(c.w) & 0xFFu;
     if cw(35u) != 0u {
         o.w |= 0x80u;
@@ -1319,7 +1318,9 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
     if anchor && k > 1 {
         let base = pos / k;
         let sub = select(pos % k, k - 1 - pos % k, flip);
-        let value = fold(uv + divf32((base * 16 - origin) * delta, extent));
+        // Anchored axes have |delta| == extent, including flipped sprites.
+        let offset = base * 16 - origin;
+        let value = fold(uv + select(offset, -offset, flip));
         return k * 16 * (value >> 4u) + 16 * sub + (value & 15);
     }
     let value = uv + divf32((pos * 16 - origin * k) * delta, extent * k);
