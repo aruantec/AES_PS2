@@ -181,7 +181,7 @@ fn known(pair: &MicroPair) -> bool {
         | Lower::Mr32 { .. } | Lower::Mtir { .. } | Lower::Mfir { .. } | Lower::Div { .. } | Lower::Sqrt { .. } | Lower::Rsqrt { .. }
         | Lower::Waitq | Lower::Xtop { .. } | Lower::Xitop { .. } | Lower::Fcget { .. } | Lower::Fm { .. } | Lower::Br { .. } | Lower::Bal { .. }
         | Lower::Jr { .. } | Lower::Jalr { .. } | Lower::Mfp { .. } | Lower::Waitp
-        | Lower::Efu { op: Efu::Esadd | Efu::Ersadd | Efu::Eleng, .. })
+        | Lower::Efu { op: Efu::Esadd | Efu::Eleng, .. })
         || matches!(lo, Lower::Fc { op, .. } if op != FcOp::Set);
     upper && lower
 }
@@ -822,6 +822,8 @@ impl Emit<'_> {
 
     /// ADD, SUB, MUL, MADD, MSUB of XMM`x` and `y`.
     fn sum(&mut self, op: Fmac, to: u8, lanes: u8, x: u8, y: Rm, n: usize) {
+        #[cfg(feature="vu-fmac")]
+        super::census::arithmetic(self.a,self.flow.pairs[n].pipes().0,true,x,y);
         let k = self.k(lanes);
         let accumulates = matches!(op, Fmac::Madd | Fmac::Msub);
         let acc = if accumulates { self.read(A) } else { 0 };
@@ -1399,6 +1401,8 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
         e.pinned = 0;
         if waits(lo) { e.quotient_due(true, at); }
         else if matches!(up, Upper::Arith { src: Src::Q, .. }) { e.quotient_due(false, at); }
+        #[cfg(feature="vu-fmac")]
+        super::census::flags(e.a,lo,true);
         let copy = e.lower_before(n, at);
         e.upper(n, at);
         e.lower_after(n, copy, at);
@@ -1450,6 +1454,8 @@ pub(super) fn emit(a: &mut Assembler, pairs: &[MicroPair], pc: usize, touch: boo
         dynasm!(a; movups xmm0, [rsp + KEPT + at]; movups [rbp + at], xmm0);
     }
     for (i, &at) in ranges.iter().enumerate().rev() { dynasm!(a; movups xmm0, [rsp + SCALARS + 16 * i as i32]; movups [rbx + at], xmm0); }
+    #[cfg(feature="vu-fmac")]
+    super::census::event(a,7,true);
     let bails = 8 * (BAILS + pc) as i32;
     dynasm!(a; mov r9, [rsp + START]; vldmxcsr [rsp + FpMode::ACTIVE]
         ; mov rdx, [rsp + table]; inc DWORD [rdx + bails]; inc DWORD [rdx + 16 * BAILS as i32]);

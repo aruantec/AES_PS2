@@ -5,6 +5,8 @@ use crate::code::{Piece, Pool};
 use dynasmrt::{AssemblyOffset, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
 type Assembler = VecAssembler<X64Relocation>;
 
+#[cfg(feature = "vu-fmac")]
+mod census;
 mod native;
 use native::FpMode;
 mod ahead;
@@ -830,6 +832,69 @@ mod tests {
     }
 
     #[test]
+    fn wider_guards_match_vu_results_and_delayed_flags() {
+        if !native::avx2() { return; }
+        // ADD, SUB, MULx and a partial MULx with the same operands. Include
+        // opposite signs, close cancellation and exceptional inactive lanes.
+        let words = [0x4be2_08e8, 0x4be2_092c, 0x4be2_0958, 0x4b82_0998];
+        let ops: Vec<_> = words.iter().map(|&w| aruanps2_vu::decode_macro(w).unwrap()).collect();
+        let run = MacroRun::compile(&words).unwrap();
+        let check = |fs: [u32;4], ft: u32| {
+            let mut fast = Vu::new(0);
+            fast.vf[1] = fs;
+            fast.vf[2] = [ft, ft ^ 0x8000_0000, ft, ft];
+            let mut slow = fast.clone();
+            let issued = crate::code::check_mxcsr(|| run.run(&mut fast, 100));
+            assert_eq!(issued, slow.issue_run(&ops, 100));
+            let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+            fast.save(&mut a);
+            slow.save(&mut b);
+            assert!(a.buf == b.buf, "fs={fs:x?}, ft={ft:x}");
+        };
+        for e in 0..=255u32 {
+            let ft = (e << 23) | 0x7f_ffff;
+            for bound in [127u32,128,380,381] {
+                let x = bound.saturating_sub(e).min(255) << 23;
+                check([x, x | 0x807f_ffff, 0, 0x8000_0000], ft);
+            }
+            check([ft - 1, ft, ft ^ 0x8000_0000, 0], ft);
+            check([ft, 1, 0xffff_ffff, 0x8000_0000], ft);
+        }
+        check([0, 0x8000_0000, 0x3eff_ffff, 0x3e80_0000], 0xff7f_fffe);
+        check([0x7ef9_43a4, 0, 0x6a50_4e5c, 0xe83e_d12e], 0x3cef_1360);
+    }
+
+    #[test]
+    fn immediate_add_alignment_matches_scalar_for_both_exponent_orders() {
+        if !native::avx2() { return; }
+        // ADDi.xyzw, ADDAi.xz and an ACC consumer. Compare the pending
+        // pipeline and flags as well as the registers at each budget exit.
+        let words = [0x4be0_08a2, 0x4b40_0a3e, 0x4be2_18c9];
+        let ops: Vec<_> = words.iter().map(|&w| aruanps2_vu::decode_macro(w).unwrap()).collect();
+        let run = MacroRun::compile(&words).unwrap();
+        for gap in 0..=95 {
+            let small = (80 + (95-gap)/2) << 23 | 0x55_5555;
+            let large = small + (gap << 23);
+            for (x, i) in [(small, large), (large, small), (large, 0x8000_0000),
+                           (small, 0x7fff_ffff), (large, 1)] {
+                let mut base = Vu::new(0);
+                base.i = i;
+                base.vf[1] = [x, x ^ 0x8000_0000, x | 0x7f_ffff, 0x8000_0000];
+                base.vf[3] = [0x3f80_0000; 4];
+                for budget in [1, 2, 16] {
+                    let (mut fast, mut slow) = (base.clone(), base.clone());
+                    let got = crate::code::check_mxcsr(|| run.run(&mut fast, budget));
+                    assert_eq!(got, slow.issue_run(&ops, budget));
+                    let (mut a, mut b) = (aruan_snap::Writer::new(), aruan_snap::Writer::new());
+                    fast.save(&mut a);
+                    slow.save(&mut b);
+                    assert!(a.buf == b.buf, "fs={x:x}, i={i:x}, budget={budget}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compiled_macro_runs_issue_like_the_interpreter() {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
@@ -1354,7 +1419,7 @@ mod tests {
             let odd = [4, 16, 64][trial / 3 % 3];
             let value = |r: u64| {
                 let exp = if (r >> 40) % odd == 0 {
-                    [0, 1, 254, 255, 79, 80, 81, 174, 175, 176, 177][(r >> 8) as usize % 11]
+                    [0, 1, 254, 255, 75, 76, 77, 79, 80, 81, 174, 175, 176, 177, 185, 186, 187][(r >> 8) as usize % 17]
                 } else { 118 + (r >> 8) as u32 % 18 };
                 // Few mantissas, so sums cancel to zero now and then.
                 let mantissa = if r & 0x30 == 0 { (r >> 20) as u32 & 0x7f_ffff } else { ((r >> 20) as u32 & 3) << 21 };
