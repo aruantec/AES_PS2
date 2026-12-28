@@ -164,8 +164,6 @@ pub const STATE_MAGIC: u32 = 0x4B50_4F49; // "IOPK"
 pub const STATE_VERSION: u32 = 6;
 
 // Thread attributes, states and wait types (ps2sdk thbase.h).
-const TH_NO_FILLSTACK: u32 = 0x0010_0000;
-const TH_CLEAR_STACK: u32 = 0x0020_0000;
 /// The smallest stack a thread can have. The hardware refuses 300 bytes;
 /// the register context of a thread that has not run yet takes 0x130.
 const MIN_STACK: u32 = 0x130;
@@ -1444,8 +1442,9 @@ impl IopKernel {
         if stack_size < MIN_STACK {
             return Err(KE_ILLEGAL_STACKSIZE);
         }
-        // Stack initialization flags are consumed below, before module arguments.
-        if attr & !(0x0300_0008 | TH_NO_FILLSTACK | TH_CLEAR_STACK) != 0 {
+        // The real IOP kernel rejects the SDK's documented stack fill flags
+        // on this target BIOS. Keep only the observed thread-mode flags.
+        if attr & !0x0300_0008 != 0 {
             return Err(KE_ILLEGAL_ATTR);
         }
         let ss = stack_size.max(0x200).saturating_add(15) / 16 * 16;
@@ -1457,11 +1456,7 @@ impl IopKernel {
         // Assume an all-ones watermark for normal stacks. A fresh stack
         // backed by zeroed RAM can make a driver's first run fail.
         let bytes = &mut self.iop.hw.ram[stack as usize..(stack + ss) as usize];
-        if attr & TH_CLEAR_STACK != 0 {
-            bytes.fill(0);
-        } else if attr & TH_NO_FILLSTACK == 0 {
-            bytes.fill(0xFF);
-        }
+        bytes.fill(0xFF);
         let id = self.new_id();
         self.k.threads.push(Thread {
             id,

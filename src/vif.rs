@@ -451,7 +451,13 @@ impl Vif {
             self.state,
             State::Wait(Wait::Flush | Wait::FlushA | Wait::PathsThenStart | Wait::NoP3Image)
         );
-        let fqc = (self.fifo.len() as u32).div_ceil(4).min(31);
+        // During an interrupt wait the hardware exposes FQC as zero while
+        // retaining the queued words for STC to resume the packet.
+        let fqc = if matches!(self.state, State::Wait(Wait::Interrupt)) {
+            0
+        } else {
+            (self.fifo.len() as u32).div_ceil(4).min(31)
+        };
         let mut s = self.stat & !(STAT_VPS | STAT_VEW | STAT_VGW) & !(0x1F << 24);
         s |= vps | (vew as u32) << 2 | ((vgw && self.unit == 1) as u32) << 3 | fqc << 24;
         if self.unit == 0 {

@@ -512,24 +512,22 @@ fn kernel_modules_from_the_disc_are_not_run() {
 // ---- threads ------------------------------------------------------------------
 
 #[test]
-fn fresh_thread_stack_respects_fill_attributes() {
+fn fresh_thread_stack_rejects_unsupported_fill_attributes() {
     let mut r = Rig::new();
     const SIZE: usize = 0x450; // Valid stack with padding in the allocator's final block.
-    let create = |r: &mut Rig, attr, size| {
+    let create = |r: &mut Rig, attr: u32, size| {
         r.k.create_thread(0x0200_0000 | attr, 0, 0x20000, size, 40, 0)
     };
     assert_eq!(create(&mut r, 0, 0x12f), Err(KE_ILLEGAL_STACKSIZE));
     assert_eq!(create(&mut r, 1, 0x400), Err(KE_ILLEGAL_ATTR));
-    for (attr, expected) in [(0, 0xFF), (TH_NO_FILLSTACK, 0x35), (TH_CLEAR_STACK, 0)] {
-        let id = create(&mut r, attr, SIZE as u32).unwrap();
-        let i = r.k.thread_ix(id).unwrap();
-        let base = r.k.k.threads[i].stack as usize;
-        let ram = &mut r.k.iop.hw.ram;
-        assert!(ram[base..base + SIZE].iter().all(|&b| b == expected));
-        assert_eq!(ram[base + SIZE], 0);
-        ram[base..base + SIZE].fill(0x35);
-        r.k.k.threads.remove(i);
-        r.k.free(base as u32);
+    let id = create(&mut r, 0, SIZE as u32).unwrap();
+    let i = r.k.thread_ix(id).unwrap();
+    let base = r.k.k.threads[i].stack as usize;
+    let ram = &mut r.k.iop.hw.ram;
+    assert!(ram[base..base + SIZE].iter().all(|&b| b == 0xFF));
+    assert_eq!(ram[base + SIZE], 0);
+    for attr in [0x0010_0000, 0x0020_0000] {
+        assert_eq!(create(&mut r, attr, SIZE as u32), Err(KE_ILLEGAL_ATTR));
     }
     // Cold Fear's sound library asks for less than 0x400 bytes.
     assert!(create(&mut r, 0, 0x130).is_ok());
