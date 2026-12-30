@@ -1,18 +1,24 @@
 // Transient decoded textures occupy the tail of the palette arena. Each job
 // has one immutable texture location and palette for this hazard-free batch.
 @compute @workgroup_size(256)
-fn unpack_tiles(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+fn unpack_tiles(@builtin(workgroup_id) g: vec3<u32>, @builtin(num_workgroups) all: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     setup(true,opw(1u));
-    let a = opw(13u) + g.x * 2u;
+    // Which texture, which level of detail, which 256 texels of it. Behind
+    // the last group's word: a primitive with each texture, and its place.
+    let part = bins[opw(13u) + g.x];
+    let a = opw(13u) + all.x + (part >> 16u) * 2u;
     P = bins[a] * PW;
     C = pw(1u) * CW;
-    let i = bins[a+1u] + lane;
-    if i >= (1u << (cw(4u)+cw(5u))) { return; }
-    let m = cw(22u);
-    let x = i & ((1u << cw(4u)) - 1u);
-    let y = i >> cw(4u);
+    let level = (part >> 13u) & 7u;
+    let i = (part & 8191u) * 256u + lane;
+    let size = 1u << (cw(4u)+cw(5u));
+    if i >= size >> (2u * level) { return; }
+    let m = cw(22u + level);
+    let wide = cw(4u) - level;
+    let x = i & ((1u << wide) - 1u);
+    let y = i >> wide;
     // The address and palette are taken from the same primitive.
-    cluts[opw(14u) + (pw(3u) >> 10u) - 1u + i] = fetch(m & 65535u, m >> 16u, x, y, 0u);
+    cluts[opw(14u) + bins[a + 1u] - 1u + level_at(size, level) + i] = fetch(m & 65535u, m >> 16u, x, y, 0u);
 }
 
 struct SurfaceVertex {

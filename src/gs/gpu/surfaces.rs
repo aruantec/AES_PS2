@@ -57,6 +57,7 @@ pub(super) fn plan(r: &mut Recorder, first: u32, count: u32, k: u32, mut layer: 
     let table = r.stream.len() as u32;
     let mut last = None;
     let mut cache = 0;
+    let (mut tiles, mut kinds): (Vec<u32>, Vec<u32>) = Default::default();
     for (n, p) in r.prims[source..end].chunks_exact_mut(PW).enumerate() {
         let version = (p[1], p[2], p[3] & 16);
         if last != Some(version) {
@@ -73,11 +74,11 @@ pub(super) fn plan(r: &mut Recorder, first: u32, count: u32, k: u32, mut layer: 
                 && (p[2] >> 31 != 0 || indexed)
             {
                 let size = 1u32 << (c[4] + c[5]);
-                if next + size <= CACHE_WORDS {
+                if next + size <= CACHE_WORDS && tiles.len() < 60000 {
                     cache = next + 1;
-                    for start in (0..size).step_by(256) {
-                        r.stream.extend_from_slice(&[first + n as u32, start]);
-                    }
+                    let texture = kinds.len() as u32 / 2;
+                    tiles.extend((0..size.div_ceil(256)).map(|tile| texture << 16 | tile));
+                    kinds.extend([first + n as u32, cache]);
                     next += size;
                 }
             }
@@ -86,7 +87,6 @@ pub(super) fn plan(r: &mut Recorder, first: u32, count: u32, k: u32, mut layer: 
         p[3] |= cache << 10;
     }
     if !indexed && !layer {
-        r.stream.truncate(table as usize);
         for p in r.prims[source..end].chunks_exact_mut(PW) { p[3] &= 1023; }
         return;
     }
@@ -95,7 +95,9 @@ pub(super) fn plan(r: &mut Recorder, first: u32, count: u32, k: u32, mut layer: 
     op.p[9] = indexed as u32;
     op.p[10] = first;
     op.p[11] = count;
-    op.p[12] = (r.stream.len() as u32 - table) / 2;
+    op.p[12] = tiles.len() as u32;
+    r.stream.extend(tiles);
+    r.stream.extend(kinds);
     op.p[13] = table;
     op.p[15] = if layer { LAYER } else { ORDERED };
     r.cache_words = r.cache_words.max(next);

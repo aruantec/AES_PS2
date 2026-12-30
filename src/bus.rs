@@ -342,6 +342,8 @@ pub struct Bus {
     pub(crate) vu1_end: Option<(u64, u32)>,
     /// The clock of the instruction the EE is stepping through.
     pub(crate) ee_now: u64,
+    /// The EE clock against that of a real machine.
+    pub(crate) pace: crate::timer::Pace,
     /// The clock of the first instruction of a block of compiled EE code that
     /// meets VU0.
     #[cfg(target_arch = "x86_64")]
@@ -489,6 +491,7 @@ impl Bus {
             pipe: None,
             vu1_end: None,
             ee_now: 0,
+            pace: Default::default(),
             #[cfg(target_arch = "x86_64")]
             block_clock: 0,
             #[cfg(target_arch = "x86_64")]
@@ -847,7 +850,7 @@ impl Bus {
             }
             crate::iop_bus::CDVD_BASE..=crate::iop_bus::CDVD_END => {
                 let mut out = [0u8; N];
-                out[0] = self.cdvd.read8(addr - crate::iop_bus::CDVD_BASE, self.now / 8);
+                out[0] = self.cdvd.read8(addr - crate::iop_bus::CDVD_BASE, self.pace.base(self.now) / 8);
                 out
             }
             crate::bios::ROM1_BASE..=0x1E7F_FFFF
@@ -913,7 +916,7 @@ impl Bus {
             // Assumption: EE writes reach the drive's registers without
             // disc access (only reads were observed from the EE).
             crate::iop_bus::CDVD_BASE..=crate::iop_bus::CDVD_END => {
-                self.cdvd.write8(addr - crate::iop_bus::CDVD_BASE, v[0], self.now / 8, None);
+                self.cdvd.write8(addr - crate::iop_bus::CDVD_BASE, v[0], self.pace.base(self.now) / 8, None);
             }
             GS_BASE..=0x1200_1FFF => {
                 let off = addr - GS_BASE;

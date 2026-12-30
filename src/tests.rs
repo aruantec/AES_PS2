@@ -2918,8 +2918,14 @@ fn interlocked_read_resumes_at_vu0_end_inside_the_service_interval() {
 fn vu1_runs_beside_the_ee_while_the_ee_polls() {
     fn run(threaded: bool) -> (Vec<u8>, bool, u32, u32, u64) {
         let mut p = Ps2::new();
-        p.vu_overlap = threaded;
-        p.vu_iop_overlap = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            p.vu_overlap = threaded;
+            p.vu_iop_overlap = false;
+        }
+        // Portable execution still checks polling and deterministic state.
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = threaded;
         const PAIRS: usize = 1500;
         assert!((PAIRS + 1) * 8 <= p.bus.vu1.micro.len());
         for (i, pair) in p.bus.vu1.micro.chunks_exact_mut(8).take(PAIRS).enumerate() {
@@ -3247,14 +3253,14 @@ fn savestate_round_trip_continues_frame_for_frame() {
 fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     let mut p = Ps2::new();
     let baseline = p.save_state();
-    assert_eq!(&baseline[8..12], &7u32.to_le_bytes());
+    assert_eq!(&baseline[8..12], &8u32.to_le_bytes());
     let line = 0x9000;
     let b = &mut p.bus;
     b.dcache.cache_op(0x18, line, &mut b.ram);
     b.ram.write_span(line as usize, 16).fill(0x11);
     assert!(b.dcache.sif0(line, &[0x22; 16], &b.ram));
     let state = p.save_state();
-    assert_eq!(&state[8..12], &7u32.to_le_bytes());
+    assert_eq!(&state[8..12], &8u32.to_le_bytes());
     let mut restored = Ps2::new();
     assert!(restored.load_state(&state[..state.len() - 1]).is_err());
     restored.load_state(&state).unwrap();
@@ -3262,12 +3268,15 @@ fn state_preserves_a_pending_sif_reply_and_reads_legacy_states() {
     assert_eq!(b.ram[line as usize], 0x11);
     b.dcache.cache_op(0x1a, line, &mut b.ram);
     assert_eq!(b.ram[line as usize], 0x22);
-    let mut legacy = baseline.clone();
-    legacy[8..12].copy_from_slice(&6u32.to_le_bytes());
-    legacy.pop(); // Version 6 ends before the BIOS quantum flag.
-    restored.load_state(&legacy).unwrap();
-    assert_eq!(restored.bus.dcache.len(), 0);
-    assert!(baseline == restored.save_state());
+    // Version 7 ends before the clock of a real machine, version 6 before
+    // the BIOS quantum flag as well.
+    for (version, less) in [(7u32, 8), (6, 9)] {
+        let mut legacy = baseline[..baseline.len() - less].to_vec();
+        legacy[8..12].copy_from_slice(&version.to_le_bytes());
+        restored.load_state(&legacy).unwrap();
+        assert_eq!(restored.bus.dcache.len(), 0);
+        assert!(baseline == restored.save_state(), "{version}");
+    }
 }
 
 #[test]

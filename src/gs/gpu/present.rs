@@ -144,7 +144,11 @@ pub fn pcrtc(c: &Crtc, k: u32, word: &dyn Fn(usize, u32) -> u32) -> (Vec<u32>, u
         let (x, y) = (bx / k, by / k);
         let j = (by % k) * k + bx % k;
         let (wi, sh, m) = locate(ci.fb.psm, ci.fb.fbp * 32, ci.fb.fbw, x, y);
-        fb_color((word(wi, j) >> sh) & m, ci.fb.psm)
+        let raw = (word(wi, j) >> sh) & m;
+        if k > 1 && matches!(ci.fb.psm, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S) {
+            return undithered(&ci.fb, raw, bx, by, k, word);
+        }
+        fb_color(raw, ci.fb.psm)
     };
     let bg = c.bgcolor as u32 & 0xFF_FFFF;
     for oy in 0..h {
@@ -170,6 +174,27 @@ pub fn pcrtc(c: &Crtc, k: u32, word: &dyn Fn(usize, u32) -> u32) -> (Vec<u32>, u
         }
     }
     (out, w as usize, h as usize)
+}
+
+/// The color a sample of a dithered 16-bit buffer stands for: the mean of the
+/// 4 x 4 samples of the pattern around it that are at most one step away, from
+/// 4x on two.
+fn undithered(fb: &Dispfb, raw: u32, bx: u32, by: u32, k: u32, word: &dyn Fn(usize, u32) -> u32) -> u32 {
+    let fives = |v: u32| [0, 5, 10].map(|s| (v >> s & 31) as i32);
+    let own = fives(raw);
+    let (mut sum, mut n) = ([0; 3], 0);
+    for y in (by & !3)..(by & !3) + 4 {
+        for x in (bx & !3)..(bx & !3) + 4 {
+            let (wi, sh, _) = locate(fb.psm, fb.fbp * 32, fb.fbw, x / k, y / k);
+            let s = fives(word(wi, (y % k) * k + x % k) >> sh);
+            if (0..3).all(|i| (s[i] - own[i]).abs() <= if k < 4 { 1 } else { 2 }) {
+                (0..3).for_each(|i| sum[i] += s[i]);
+                n += 1;
+            }
+        }
+    }
+    let m = sum.map(|v| ((v * 8 + n / 2) / n) as u32);
+    m[0] | m[1] << 8 | m[2] << 16 | fb_color(raw, fb.psm) & 0xFF00_0000
 }
 
 /// A picture (0x00RRGGBB).

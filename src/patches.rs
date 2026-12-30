@@ -25,13 +25,27 @@
 //! eight digits write one, two or four bytes. A value with a decimal point
 //! is a 32-bit float. Addresses are places in the 32 MB of main memory.
 //!
+//! `console = 4` lets the emulated console compute up to four times as fast (2
+//! to 8), for games that slow down on a real one. It needs no address. The
+//! picture rate, the sound and the clocks a game measures time with stay. A
+//! front end can use less of it (`Ps2::limit_console_speed`).
+//!
 //! Whether a patch is on is not machine state: it takes effect at the next
 //! V-BLANK, also after a savestate that was made with another choice.
 use crate::bus::{EeRam, RAM_MASK};
 
 /// Patches the core brings along, in the same format. Each one is documented
 /// in AGENTS.md ("Owner-approved per-game exceptions").
-const BUILT_IN: [(&str, &str); 1] = [("Rayman 2 - Revolution (USA)", include_str!("patches/SLUS-20138.txt"))];
+const BUILT_IN: [(&str, &str); 2] = [
+    ("Rayman 2 - Revolution (USA)", include_str!("patches/SLUS-20138.txt")),
+    ("Shadow of the Colossus (USA)", include_str!("patches/SCUS-97472.txt")),
+];
+
+/// Offered for every game whose own patches leave the console's speed alone.
+const EVERY_GAME: &str = "[Faster console]
+about = For games that slow down on a real console: this one computes four times as fast. Not every game copes with it.
+console = 4
+";
 
 /// Those patches as files, name (without an extension) and text, for front
 /// ends that keep them in the user's folder. A file there counts instead of
@@ -64,6 +78,8 @@ pub struct Patch {
     /// On unless the user decides otherwise.
     pub default: bool,
     pub enabled: bool,
+    /// How many times faster than a real one the console computes, 1 to 8.
+    pub console: u32,
     lines: Vec<Line>,
 }
 
@@ -142,7 +158,7 @@ impl PatchFile {
         if file.games.is_empty() {
             file.games.push(product(name).ok_or("no line says which game it is for, like: game = SLUS-20138")?);
         }
-        if let Some(p) = file.patches.iter().find(|p| p.lines.is_empty()) {
+        if let Some(p) = file.patches.iter().find(|p| p.lines.is_empty() && p.console == 1) {
             return Err(format!("[{}] changes nothing", p.name));
         }
         Ok(file)
@@ -155,7 +171,7 @@ impl PatchFile {
                 return Err("every patch needs a name of its own".into());
             }
             self.patches.push(Patch {
-                name: name.into(), about: String::new(), default: false, enabled: false, lines: Vec::new(),
+                name: name.into(), about: String::new(), default: false, enabled: false, console: 1, lines: Vec::new(),
             });
             return Ok(());
         }
@@ -181,8 +197,12 @@ impl PatchFile {
                     p.enabled = p.default;
                     Ok(())
                 }
+                ("console", Some(p)) => {
+                    p.console = text.parse().ok().filter(|n| (2..=8).contains(n)).ok_or("console is a number from 2 to 8")?;
+                    Ok(())
+                }
                 ("game" | "title", _) => Err(format!("\"{key}\" belongs above the first [name]")),
-                ("about" | "enabled", None) => Err(format!("\"{key}\" belongs below a [name]")),
+                ("about" | "enabled" | "console", None) => Err(format!("\"{key}\" belongs below a [name]")),
                 _ => Err(format!("\"{key}\" is unknown")),
             };
         }
@@ -196,7 +216,7 @@ impl PatchFile {
 
 /// The patches for a game: those that come with the core, and those from
 /// `files`. The later one of two with the same name counts, so a file can
-/// replace a patch of the core.
+/// replace a patch of the core. Every game can have a faster console.
 pub fn for_game(game: &str, files: impl IntoIterator<Item = PatchFile>) -> Vec<Patch> {
     let built_in = built_in().filter_map(|(_, text)| PatchFile::parse("", text).ok());
     let mut all: Vec<Patch> = Vec::new();
@@ -207,6 +227,9 @@ pub fn for_game(game: &str, files: impl IntoIterator<Item = PatchFile>) -> Vec<P
                 None => all.push(p),
             }
         }
+    }
+    if all.iter().all(|p| p.console == 1) {
+        all.extend(PatchFile::parse(game, EVERY_GAME).into_iter().flat_map(|f| f.patches));
     }
     all
 }
@@ -286,6 +309,8 @@ mod tests {
             ("game = Rayman", "line 1: \"Rayman\" is not a product"),
             ("[a]\ncolour = red", "line 2: \"colour\" is unknown"),
             ("[a]\nenabled = maybe", "line 2: enabled is yes or no"),
+            ("[a]\nconsole = 9", "line 2: console is a number"),
+            ("console = 4", "line 1: \"console\" belongs"),
             ("[a]", "[a] changes nothing"),
         ] {
             let e = PatchFile::parse("SLUS-20138", text).unwrap_err();
@@ -302,7 +327,11 @@ mod tests {
         }
         let built_in = for_game("SLUS-20138", []);
         assert_eq!(built_in[0].name, SIXTY);
-        assert!(for_game("SLUS-20139", []).is_empty());
+        // Any game can have a faster console, but nobody gets it unasked.
+        let speeds = |game: &str| for_game(game, []).iter().map(|p| (p.name.clone(), p.console, p.enabled)).collect::<Vec<_>>();
+        assert_eq!(speeds("SLUS-20139"), [("Faster console".to_string(), 4, false)]);
+        assert_eq!(speeds("SLUS-20138")[1..], speeds("SLUS-20139"));
+        assert_eq!(speeds("SCUS-97472"), [(SIXTY.to_string(), 6, true)]);
         // A file adds patches, and replaces one of the core by its name.
         let mine = PatchFile::parse("SLUS-20138", "[60 FPS]\n10: 05\n[More]\n10: 05").unwrap();
         let all = for_game("SLUS-20138", [mine.clone()]);
@@ -353,6 +382,61 @@ mod tests {
             put(&mut p, AT + 4, 0);
             assert_eq!((floor(&mut p, true), word(&p, AT)), (1, WORDS[0]), "other code, jit {jit}");
         }
+    }
+
+    /// A faster console gets more done in a field. The picture rate, the
+    /// sound, the IOP and the timers do not notice, nor does a savestate.
+    #[test]
+    fn a_faster_console_keeps_the_time_of_a_real_one() {
+        use crate::timer::{CUE, T_BASE, T_COUNT, T_MODE};
+        let machine = |speed: u32| {
+            let mut p = Ps2::new();
+            // Counts in s0.
+            for (n, w) in [0x2610_0001u32, 0x1000_FFFE, 0].into_iter().enumerate() { put(&mut p, 0x10_0000 + 4 * n, w); }
+            p.ee.jump(0x8010_0000);
+            // The bus clock by 256, and H-BLANKs.
+            for (t, clock) in [(0, 2), (1, 3)] { p.bus.timers.write(T_BASE + 0x800 * t + T_MODE, CUE | clock); }
+            if speed != 1 {
+                p.set_patches(PatchFile::parse("SLUS-20138", &format!("[a]\nenabled = yes\nconsole = {speed}")).unwrap().patches);
+            }
+            p
+        };
+        let field = |p: &mut Ps2| {
+            let (cycles, count) = (p.ee.cycles, p.ee.gpr32(16));
+            p.run_frame();
+            (p.ee.cycles - cycles, p.ee.gpr32(16) - count)
+        };
+        let (mut a, mut b) = (machine(1), machine(4));
+        for _ in 0..6 { field(&mut a); field(&mut b); }
+        let (x, y) = (field(&mut a), field(&mut b));
+        assert!(y.0.abs_diff(4 * x.0) < 64 && y.1.abs_diff(4 * x.1) < 64, "{x:?} {y:?}");
+        for t in 0..2 {
+            let ticks = |p: &mut Ps2| p.bus.timers.read(T_BASE + 0x800 * t + T_COUNT);
+            assert!(ticks(&mut a).abs_diff(ticks(&mut b)) <= 1, "timer {t}");
+        }
+        let sound = |p: &mut Ps2| p.take_audio().len();
+        assert!(sound(&mut a).abs_diff(sound(&mut b)) <= 2);
+        // A state knows how far the slower parts are, whatever the speed of
+        // the machine that takes it.
+        let state = b.save_state();
+        for speed in [4, 1] {
+            let mut c = machine(speed);
+            field(&mut c);
+            c.load_state(&state).unwrap();
+            assert!(c.save_state() == state, "{speed}");
+            let now = field(&mut c);
+            // Only the line under way keeps its length.
+            let want = if speed == 4 { y } else { x };
+            assert!(now.0.abs_diff(want.0) < 4 * 20_000, "{speed}: {now:?} {want:?}");
+            if speed == 4 { field(&mut b); assert!(c.save_state() == b.save_state()); }
+        }
+        // As much as the front end allows, then off again.
+        b.limit_console_speed(2);
+        field(&mut b);
+        assert!(field(&mut b).0.abs_diff(2 * x.0) < 64 && b.wanted_console_speed() == 4);
+        b.enable_patch("a", false);
+        field(&mut b);
+        assert!(field(&mut b).0.abs_diff(x.0) < 64);
     }
 
     #[test]

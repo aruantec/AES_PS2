@@ -754,6 +754,35 @@ fn mixer_routes_voices_and_core0_into_core1() {
     assert!(s.take_audio().iter().all(|&x| x == 0));
 }
 
+/// Two loud voices on each core. The exact output is cut to 16 bits, the open
+/// one is not, and both are the same while nothing is cut.
+#[test]
+fn the_open_output_keeps_what_the_exact_one_cuts() {
+    let play = |voices: usize| {
+        let mut s = Spu2::new();
+        for c in 0..2 {
+            for v in 0..voices { tone(&mut s, c, v); }
+            let b = 0x760 + c as u32 * 0x28;
+            for r in [0, 2] { s.write16(b + r, 0x3FFF); }
+            for r in [0, 2] { s.write16(b + 2 * AVOLL as u32 + r, 0x7FFF); }
+            for r in [VMIXL, VMIXR] { s.write16(reg(c, r), 3); }
+            s.write16(reg(c, MMIX), MMIX_MSNDL | MMIX_MSNDR | MMIX_MINL | MMIX_MINR);
+        }
+        s
+    };
+    let run = |voices: usize| {
+        let (mut a, mut b) = (play(voices), play(voices));
+        ticks(&mut a, 60);
+        ticks(&mut b, 60);
+        (a.take_audio(), b.take_open_audio())
+    };
+    let (exact, open) = run(2);
+    assert_eq!(exact.len(), open.len());
+    assert!(exact[100] >= 32765 && (60000..=65536).contains(&open[100]), "{} {}", exact[100], open[100]);
+    let (exact, open) = run(1);
+    assert!(open[100] > 29000 && open.iter().zip(&exact).all(|(o, e)| *o == *e as i32));
+}
+
 /// The public "Hall" reverb preset (PS1 units of 8 bytes, here x4 words).
 fn hall_regs(esa: u32) -> ReverbRegs {
     use slot::*;

@@ -286,6 +286,7 @@ pub(super) fn with_worker(gpu: GpuRenderer) -> Box<dyn Renderer> {
     });
     if reader.is_err() { return Box::new(gpu); }
     let worker = std::thread::Builder::new().name("PS2 GS".into()).spawn(move || {
+        crate::cores::busy_thread();
         let mut active = None;
         while let Ok(job) = jobs.recv() {
             let result = match job {

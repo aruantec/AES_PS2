@@ -30,6 +30,10 @@ static COUNTING: AtomicBool = AtomicBool::new(false);
 /// Aggregated host measurements for one observed run.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    #[cfg(feature = "vu-fmac")]
+    pub fmac: fmac::Census,
+    #[cfg(feature = "ee-products")]
+    pub products: products::Products,
     pub linked_issues: u64,
     pub standalone_ee_issues: u64,
     pub chain_calls: u64,
@@ -390,11 +394,19 @@ pub fn with_profile<R>(sample: bool, run: impl FnOnce() -> R) -> (R, Snapshot) {
         inner.sampler.set_enabled(sample);
     }
     let _ = crate::observe::take_gs_prep();
+    #[cfg(feature = "ee-products")]
+    products::take();
+    #[cfg(feature = "vu-fmac")]
+    fmac::take();
     COUNTING.store(!sample, Relaxed);
     crate::observe::TIMING.store(!sample, Relaxed);
     let result = crate::observe::with_observer(record, run);
     drop(restore);
     let snap = inner().lock().expect("profile lock").finish();
+    #[cfg(feature = "ee-products")]
+    let snap = Snapshot { products: products::take(), ..snap };
+    #[cfg(feature = "vu-fmac")]
+    let snap = Snapshot { fmac: fmac::take(), ..snap };
     (result, snap)
 }
 
@@ -462,3 +474,9 @@ pub const ACTIVITY_NAMES: [&str; 24] = [
     "barrier",
     "worker-wait",
 ];
+
+#[cfg(feature = "ee-products")]
+pub mod products;
+
+#[cfg(feature = "vu-fmac")]
+pub mod fmac;

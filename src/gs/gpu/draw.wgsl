@@ -323,6 +323,12 @@ struct Taps {
     fv: i32,
 }
 
+// Where a level of detail starts in an unpacked texture of `size` texels:
+// they follow one another, each a quarter of the one before.
+fn level_at(size: u32, level: u32) -> u32 {
+    return (4u * size - ((4u * size) >> (2u * level))) / 3u;
+}
+
 fn taps_of(u: i32, v: i32) -> Taps {
     // A texture of native texels holds k x k identical copies of each
     // texel: blend native neighbours (step k), weights from the native
@@ -376,7 +382,7 @@ fn taps_of(u: i32, v: i32) -> Taps {
         // fraction: each sample plane runs the native filter, taps one
         // native texel (k samples) apart with the native weight, so a
         // half-texel blur pass keeps the native blur radius and position.
-        if (fl & 1u) != 0u {
+        if (fl & 513u) != 0u {
             let nt = divf32(u, 16 * k);
             let rem = u - nt * 16 * k;
             let m = nt * 16 + (rem & 15) - 8;
@@ -384,7 +390,7 @@ fn taps_of(u: i32, v: i32) -> Taps {
             fu = m & 15;
             stepx = k;
         }
-        if (fl & 2u) != 0u {
+        if (fl & 514u) != 0u {
             let nt = divf32(v, 16 * k);
             let rem = v - nt * 16 * k;
             let m = nt * 16 + (rem & 15) - 8;
@@ -400,10 +406,36 @@ fn taps_of(u: i32, v: i32) -> Taps {
     return Taps(x, y, stepx, stepy, fu, fv);
 }
 
+// A native texel of a picture made smaller is not one sample, or a thin line
+// would show once for every texel the filter looks at. Four samples stand for
+// all of it, none in the line or the column of another: this is where the
+// `n`-th lies along one axis, from the first texel, and what it counts. With
+// a part of the next texel, two of them lie there.
+fn shrink_tap(n: i32, part: i32, k: i32) -> vec2<i32> {
+    if part == 0 { return vec2<i32>((2 * n + 1) * k / 8 - k / 2, 16); }
+    let next = n >> 1u;
+    return vec2<i32>((2 * (n & 1) + 1) * k / 4 - k / 2 + next * k, select(16 - part, part, next != 0));
+}
+
+// So many samples before a texel and after it.
+fn shrink_reach(k: i32) -> vec2<i32> {
+    if k < 4 { return vec2<i32>(0); }
+    return vec2<i32>(-shrink_tap(0, 0, k).x, shrink_tap(3, 0, k).x);
+}
+
 // One level of a texture: the nearest texel, or four of them weighed.
 fn filtered(lvl: u32, u: i32, v: i32, linear: bool) -> vec4<i32> {
     var t = Taps(u >> 4u, v >> 4u, 0, 0, 0, 0);
     if linear { t = taps_of(u, v); }
+    if g_hi && g_k >= 4u && (pw(3u) & 512u) != 0u {
+        var sum = vec4<i32>(0);
+        for (var n = 0; n < 4; n++) {
+            let x = shrink_tap(n, t.fu, i32(g_k));
+            let y = shrink_tap((2 * n + 1) % 5, t.fv, i32(g_k));
+            sum += x.y * y.y * unpack(texel_at(lvl, t.x + x.x, t.y + y.x));
+        }
+        return sum >> vec4<u32>(8u + u32(t.fu == 0) + u32(t.fv == 0));
+    }
     let c00 = unpack(texel_at(lvl, t.x, t.y));
     // In the middle of a texel there is no other to look at.
     if (t.fu | t.fv) == 0 { return c00; }
@@ -1261,6 +1293,21 @@ fn fold(u: i32) -> i32 {
     return u;
 }
 
+// A picture made smaller (F_SHRINK): the texel of the native sample `first`,
+// moved on by as many samples as `at` lies behind it, as an axis tied to
+// native pixels has it. The neighbour it is blended with, a native texel
+// further, stays before `end`, and all that `shrink_reach` adds between there
+// and the texel of `start`, the first native sample of the sprite.
+fn shrink_axis(at: i32, first: i32, start: i32, end: i32, k: i32) -> i32 {
+    let texel = (first - 8) >> 4u;
+    let reach = shrink_reach(k);
+    let low = max((((start - 8) >> 4u) - texel) * k + reach.x, 0);
+    let room = max((((end + 15) >> 4u) - 1 - texel) * k - 1, 0) - reach.y;
+    let sub = clamp(((at - first) * k + 8) >> 4u, low, max(room, low));
+    let n = fold(first);
+    return k * 16 * (n >> 4u) + 16 * sub + (n & 15);
+}
+
 // Texture coordinates at the drawing resolution. At k x: the hi-res
 // sample's coordinate times k, except on an axis where the texture maps
 // 1:1 to pixels (sprite / affine UV triangle, see record.rs): there the
@@ -1279,11 +1326,18 @@ fn tex_uv(kind: u32, k: i32, X: i32, Y: i32, a: Attr) -> vec3<i32> {
     if (fl & 32u) != 0u && X % k != 0 {
         t.x = min(t.x, -8 * k);
     }
-    if (fl & 3u) == 0u {
+    if (fl & 515u) == 0u {
         return t;
     }
     let px = divf32(X, k);
     let py = divf32(Y, k);
+    if (fl & 512u) != 0u {
+        let at = texcoord(a);
+        let first = texcoord(sprite_attr(1, px, py));
+        let start = texcoord(sprite_attr(1, ceil16(min(vx(0u), vx(1u))), ceil16(min(vy(0u), vy(1u)))));
+        let end = texcoord(sprite_attr(1, ceil16(max(vx(0u), vx(1u))), ceil16(max(vy(0u), vy(1u)))));
+        return vec3<i32>(shrink_axis(at.x, first.x, start.x, end.x, k), shrink_axis(at.y, first.y, start.y, end.y, k), t.z);
+    }
     var n: vec2<i32>;
     if kind == 6u {
         let coords = texcoord(sprite_attr(1, px, py));
@@ -1323,6 +1377,10 @@ fn rect_axis(pos:i32, k:i32, origin:i32, end:i32, uv:i32, limit:i32, anchor:bool
         return k * 16 * (value >> 4u) + 16 * sub + (value & 15);
     }
     let value = uv + divf32((pos * 16 - origin * k) * delta, extent * k);
+    if k > 1 && (pw(3u) & 512u) != 0u {
+        let start = uv + divf32((ceil16(min(origin, end)) * 16 - origin) * delta, extent);
+        return shrink_axis(value, uv + divf32((pos / k * 16 - origin) * delta, extent), start, max(uv, limit), k);
+    }
     return select(fold(value) * k, value, k == 1);
 }
 
@@ -1715,9 +1773,27 @@ fn draw_group(wg: u32, li: u32, rect: bool, step: bool, planes: u32) {
 
 //<exact
 // CLUT loads (load_clut in tex.rs) into snapshot slots, in order: each
-// copies its source slot, then overwrites the loaded entries.
+// copies its source slot, then overwrites the loaded entries. Or palettes
+// that do not depend on each other, one to a workgroup: the slot, and where
+// each 16 of its entries come from (`Recorder::sources`).
 @compute @workgroup_size(256)
-fn clut(@builtin(local_invocation_index) li: u32) {
+fn clut(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    if opw(2u) != 0u {
+        let one = wg.x + wg.y * nw.x;
+        if one >= opw(1u) { return; }
+        let t = opw(0u) + one * 33u;
+        let to = bins[t] * 512u;
+        for (var e = li; e < 512u; e += 256u) {
+            let from_ = bins[t + 1u + e / 16u];
+            let at = (from_ & 0x3FFFFFFFu) + e % 16u;
+            switch from_ >> 30u {
+                case 0u: { cluts[to + e] = cluts[at]; }
+                case 1u: { cluts[to + e] = bins[at] & 0xFFFFu; }
+                default: { cluts[to + e] = bins[at] >> 16u; }
+            }
+        }
+        return;
+    }
     setup(false, 1u);
     g_kk = max(opw(15u), 1u);
     let base = opw(0u);
@@ -1778,12 +1854,25 @@ fn gid(id: vec3<u32>, nw: vec3<u32>) -> u32 {
     return id.x + id.y * nw.x * 64u;
 }
 
+var<private> up: array<u32, 16>;
+
 // Host -> local pixels: native memory and every sample plane.
 @compute @workgroup_size(64)
 fn upload(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-    let g = gid(id, nw);
-    let n = opw(3u);
-    let serial = opw(10u) != 0u;
+    var g = gid(id, nw);
+    // Several at once: which one is this group's, and which part of it.
+    let several = opw(13u) != 0u;
+    var own = 0u;
+    if several {
+        let part = bins[opw(0u) + g / 64u];
+        own = opw(1u) + (part >> 16u) * 16u;
+        g = (part & 0xFFFFu) * 64u + g % 64u;
+    }
+    for (var i = 0u; i < 16u; i++) {
+        if several { up[i] = bins[own + i]; } else { up[i] = opw(i); }
+    }
+    let n = up[3];
+    let serial = up[10] != 0u;
     var i0 = g;
     var i1 = g + 1u;
     if serial {
@@ -1795,16 +1884,16 @@ fn upload(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups)
     } else if g >= n {
         return;
     }
-    let base = opw(0u);
-    let start = opw(1u);
-    let p0 = opw(2u);
-    let bp = opw(4u);
-    let bw = opw(5u);
-    let psm = opw(6u);
-    let w = opw(7u);
-    let sx = opw(8u);
-    let sy = opw(9u);
-    let kk = opw(15u);
+    let base = up[0];
+    let start = up[1];
+    let p0 = up[2];
+    let bp = up[4];
+    let bw = up[5];
+    let psm = up[6];
+    let w = up[7];
+    let sx = up[8];
+    let sy = up[9];
+    let kk = up[15];
     let bits = psm_bits(psm);
     for (var i = i0; i < i1; i++) {
         let b = start + i * bits;
@@ -1822,7 +1911,7 @@ fn upload(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups)
         let y = (sy + p / w) & 2047u;
         setup(false, 1u);
         let l = locate(psm, bp, bw, x, y);
-        st(l.w + opw(11u) * 0x100000u, 0u, l.mask << l.sh, (v & l.mask) << l.sh);
+        st(l.w + up[11] * 0x100000u, 0u, l.mask << l.sh, (v & l.mask) << l.sh);
         if kk > 0u {
             g_hi = true;
             g_kk = kk;
@@ -1916,6 +2005,27 @@ fn reduce(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups)
 fn expand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let w = gid(id, nw);
     let kk = opw(15u);
+    // Columns that only native memory has: blocks out of a list, or those of
+    // one page.
+    if opw(2u) == 1u {
+        let n = w / (64u * kk);
+        if n < opw(1u) {
+            let e = bins[opw(0u) + n];
+            let i = w % (64u * kk);
+            let at = (e & 0x3FFFu) * 64u;
+            if ((e >> (16u + i / (16u * kk))) & 1u) != 0u {
+                atomicStore(&him[at * kk + i], atomicLoad(&nat[at + i / kk]));
+            }
+        }
+        return;
+    }
+    if opw(2u) == 2u {
+        let c = w / (16u * kk);
+        if c < 128u && ((opw(4u + c / 32u) >> (c % 32u)) & 1u) != 0u {
+            atomicStore(&him[opw(0u) * kk + w], atomicLoad(&nat[opw(0u) + w / kk]));
+        }
+        return;
+    }
     // On-demand promotion. Adjacent lanes fill adjacent samples.
     if opw(1u) != 0u {
         if w < opw(1u)*kk {

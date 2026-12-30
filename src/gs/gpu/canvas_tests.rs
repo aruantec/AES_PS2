@@ -296,6 +296,33 @@ impl Scene {
         }
     }
 
+    /// A texture or a palette into the pages of a frame, or a part of one.
+    fn stream(&mut self, g: &mut Gs) {
+        let r = &mut self.r;
+        let frame = r.pick(&FRAMES);
+        let shade = r.below(256);
+        if r.chance(25) {
+            let at = frame * 32 + r.below(8 * 32);
+            let colors: Vec<u32> = (0..256).map(|n| (n ^ shade) * 0x10101 | (n / 2) << 24).collect();
+            upload(g, at, 1, PSMCT32, 16, 16, &colors);
+            self.palette = Some((at, 0));
+            return self.said.push(format!("palette at {at:x}"));
+        }
+        let psm = r.pick(&[PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT8, PSMT4, PSMT4, PSMT4, PSMT8H, PSMT4HL, PSMT4HH]);
+        let (log, at) = (r.range(3, 6) as u32, frame * 32 + r.below(7 * 32));
+        let side = 1u32 << log;
+        let mut rect = [0, 0, side, side];
+        if r.chance(30) {
+            let (x, y) = (r.below(side), r.below(side));
+            rect = [x, y, 1 + r.below(side - x), 1 + r.below(side - y)];
+        }
+        let texels: Vec<u32> = (0..rect[2] * rect[3]).map(|n| (n % rect[2] * 5 + n / rect[2] * 3 + shade) * 0x0101_0101 & 0x7fff_ffff).collect();
+        upload_at(g, at, r.below(2), psm, rect, &texels);
+        let i = r.below(4) as usize;
+        self.textures[i] = (psm, at, log, 0);
+        self.said.push(format!("texture {i} psm {psm:x} at {at:x} log {log} {rect:?}"));
+    }
+
     /// One draw with everything chosen at random.
     fn draw(&mut self, g: &mut Gs) {
         let r = &mut self.r;
@@ -330,7 +357,8 @@ impl Scene {
             _ => {
                 let i = r.below(4);
                 let (psm, bp, log, _) = self.textures[i as usize];
-                (true, psm, bp, 1, log, PALETTE + i * 0x40)
+                // Not one that lies where it draws.
+                (bp / 256 != FRAMES[onto] / 8, psm, bp, 1, log, PALETTE + i * 0x40)
             }
         };
         // Reading the depths it writes would leave open which come first.
@@ -443,6 +471,213 @@ fn canvas_draws_what_the_kernels_draw() {
     }
 }
 
+/// Textures sent into pages drawn on wait in native memory until somebody
+/// looks at the sample planes there, and nobody can tell.
+#[test]
+fn uploads_wait_for_somebody_who_looks() {
+    for (k, count) in [(2, 60), (4, 60), (8, 8)] {
+        for rasterize in [true, false] {
+            let Some(mut both) = Both::new(k) else { return };
+            // The other one fills the planes at once.
+            both.kernels.rec.defer_uploads = false;
+            both.canvas.rasterize = rasterize;
+            both.kernels.rasterize = rasterize;
+            let (mut waited, mut sum) = (0, 0.0);
+            for seed in 0..count {
+                both.start(seed as u32);
+                let mut s = Scene::new(seed * 6007 + k as u64, &mut both.gs);
+                for _ in 0..3 + seed % 12 {
+                    for _ in 0..s.r.below(5) { s.stream(&mut both.gs); }
+                    match s.r.below(100) {
+                        0..8 => s.whole_pages(&mut both.gs),
+                        8..20 => s.move_data(&mut both.gs),
+                        20..24 => { both.canvas.sync_to(&mut Gs::new()); }
+                        24..36 => both.flush(),
+                        _ => {}
+                    }
+                    s.draw(&mut both.gs);
+                }
+                both.flush();
+                waited += both.canvas.rec.columns.late(&[!0; 8]).iter().map(|w| w.count_ones()).sum::<u32>();
+                assert_eq!(both.kernels.rec.columns.late(&[!0; 8]), [0; 8]);
+                let said = || format!("scale {k} canvas {rasterize} scene {seed}\n{}", s.said.join("\n"));
+                // On the canvas what is drawn together decides who draws it.
+                let d = both.differ(s.zpsm, s.slack);
+                assert!(d.iter().all(|&d| d < if rasterize { 5.0 } else { 0.0001 }), "{d:.2?} {}", said());
+                sum += d.iter().sum::<f64>();
+                if !rasterize { assert!(both.canvas.read_back() == both.kernels.read_back(), "native memory {}", said()); }
+            }
+            assert!(sum < 0.2 * count as f64, "scale {k}: {sum:.2} of 1000 samples over {count} scenes");
+            assert!(waited > count as u32, "scale {k}: {waited} pages waited");
+        }
+    }
+}
+
+/// A picture whose black is transparent, out of the middle of a drawn one: a
+/// mask made of colours. Its first texel is not that of the sheet.
+#[test]
+fn black_is_transparent_in_a_part_of_a_drawn_picture() {
+    for k in [2, 4] {
+        let Some(mut both) = Both::new(k) else { return };
+        let g = &mut both.gs;
+        plain_state(g, FRAMES[0], PSMCT32, 0);
+        g.write_reg(RGBAQ, 0x5500_0000);
+        g.write_reg(PRIM, PRIM_SPRITE as u64);
+        sprite(g, [0, 0, SIDE, SIDE], None, 0);
+        g.write_reg(RGBAQ, 0x5501_0101);
+        for [x0, y0, x1, y1] in [[70, 300, 900, 1500], [1000, 700, 2000, 1111], [500, 1300, 1700, 1800]] {
+            for (x, y) in [(x0, y0), (x1, y1)] { g.write_reg(XYZ2, x | y << 16); }
+        }
+        // The lines from 32 on, for the alpha alone.
+        plain_state(g, FRAMES[1], PSMCT32, 0x00ff_ffff);
+        g.write_reg(TEXA, 0x40 | 1 << 15 | 0x80 << 32);
+        g.write_reg(TEX0_1, ((FRAMES[0] + WIDTH) * 32 | WIDTH << 14 | PSMCT24 << 20) as u64 | 7 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(PRIM, (PRIM_SPRITE | 1 << 4 | 1 << 8) as u64);
+        sprite(g, [0, 0, SIDE, 64], Some([0, 0]), 0);
+        both.flush();
+        assert!(both.canvas.rec.canvas.drawn() > 0);
+        assert_eq!(both.differ(PSMZ24, [0; 2]), [0.0; 3], "scale {k}");
+        let planes = both.planes();
+        let first = &planes[0][1][..4 * 2048 * (k * k) as usize];
+        for alpha in [0, 0x40] { assert!(first.iter().filter(|&&v| v >> 24 == alpha).count() > first.len() / 8, "scale {k}: no alpha {alpha:x}"); }
+    }
+}
+
+/// Fixed blending rounds to the nearest colour, the GS down. A picture that
+/// is blended over itself all the time must not get brighter from it.
+#[test]
+fn pictures_blended_again_and_again_keep_their_brightness() {
+    for k in [2, 4] {
+        let Some(mut both) = Both::new(k) else { return };
+        for n in 0..24 {
+            let g = &mut both.gs;
+            plain_state(g, FRAMES[0], PSMCT32, 0xff00_0000);
+            g.write_reg(ALPHA_1, 1 << 2 | 1 << 6);
+            g.write_reg(PRIM, (PRIM_SPRITE | 1 << 6) as u64);
+            g.write_reg(RGBAQ, 0x0850_3070 + n * 0x01_0301);
+            sprite(g, [0, 0, SIDE, SIDE], None, 0);
+            if n % 5 == 0 { both.flush(); }
+        }
+        both.flush();
+        assert!(both.canvas.rec.canvas.drawn() > 0);
+        let [a, b] = both.planes();
+        for c in 0..3 {
+            let mean = |v: &[u32]| v.iter().map(|v| f64::from(v >> (8 * c) & 255)).sum::<f64>() / v.len() as f64;
+            let off = mean(&a[0]) - mean(&b[0]);
+            assert!(off.abs() < 1.0, "scale {k}, channel {c}: {off:+.2}");
+        }
+    }
+}
+
+/// Textures with levels of detail are unpacked with all of them, and read as
+/// the kernels read them.
+#[test]
+fn levels_of_detail_are_read_as_the_kernels_do() {
+    for k in [2, 4] {
+        let Some(mut both) = Both::new(k) else { return };
+        for (psm, min) in [(PSMCT32, 2u64), (PSMT8, 3), (PSMT4, 4), (PSMCT16, 5), (PSMT8, 5)] {
+            both.start(min as u32);
+            let g = &mut both.gs;
+            // Each level another colour, so that a wrong one shows.
+            for level in 0..4u32 {
+                let side = 64 >> level;
+                let texels: Vec<u32> = (0..side * side).map(|i| {
+                    let v = (i % side * 2 + i / side) >> (3 - level) & 7;
+                    match psm { PSMCT32 => 0x8000_0000 | (0x20 + 0x30 * level) << 8 | v * 4, PSMCT16 => 0x8000 | (4 + 6 * level) << 5 | v, PSMT8 => level * 32 + v, _ => level * 4 + v / 2 }
+                }).collect();
+                upload(g, TEXTURE + level * 0x100, 1, psm, side, side, &texels);
+            }
+            let colors: Vec<u32> = (0..256).map(|i| 0x8000_0000 | i * 0x01_0000 | (255 - i) << 8 | i / 2).collect();
+            upload(g, PALETTE, 1, PSMCT32, 16, 16, &colors);
+            plain_state(g, FRAMES[0], PSMCT32, 0);
+            g.write_reg(TEX1_1, 3 << 2 | (min & 1) << 5 | min << 6);
+            g.write_reg(MIPTBP1_1, (1..4u64).fold(0, |all, l| all | ((TEXTURE as u64 + l * 0x100) | 1 << 14) << (20 * (l - 1))));
+            g.write_reg(TEX0_1, (TEXTURE | 1 << 14 | psm << 20) as u64 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35 | (PALETTE as u64) << 37 | (psm_indexed(psm) as u64) << 61);
+            g.write_reg(PRIM, (PRIM_TRIANGLE_STRIP | 1 << 4) as u64);
+            // From near to far.
+            for (x, y, q) in [(0, 0, 0.09f32), (SIDE, 0, 0.09), (0, SIDE, 1.4), (SIDE, SIDE, 1.4)] {
+                g.write_reg(ST, u64::from((x as f32 / 64.0 * q).to_bits()) | u64::from((y as f32 / 64.0 * q).to_bits()) << 32);
+                g.write_reg(RGBAQ, 0x8080_8080 | u64::from(q.to_bits()) << 32);
+                g.write_reg(XYZ2, (x * 16) as u64 | ((y * 16) as u64) << 16);
+            }
+            both.flush();
+            assert!(both.canvas.rec.canvas.cuts.iter().any(|c| c.look & 3 == 1), "scale {k}, format {psm:x}: not unpacked");
+            let d = both.differ(PSMZ24, [1; 2]);
+            assert!(d[0] < 5.0, "scale {k}, format {psm:x}, filter {min}: {d:.2?} of 1000 samples");
+        }
+    }
+}
+
+/// Many palettes end at 129, one step above one. That is no reason to leave
+/// the fixed blending: it changes two of 255 at the most. Above it is.
+#[test]
+fn a_highest_alpha_of_129_stays_with_the_fixed_blending() {
+    for (highest, shaded) in [(0x80u32, false), (0x81, false), (0x90, true)] {
+        let Some(mut both) = Both::new(2) else { return };
+        let g = &mut both.gs;
+        upload(g, TEXTURE, 1, PSMT8, 64, 64, &(0..64 * 64).map(|i| (i % 64 * 3 + i / 64) & 255).collect::<Vec<_>>());
+        upload(g, PALETTE, 1, PSMCT32, 16, 16, &(0..256).map(|i| (i * highest / 255) << 24 | i * 0x01_0101).collect::<Vec<_>>());
+        plain_state(g, FRAMES[0], PSMCT32, 0xff00_0000);
+        g.write_reg(ALPHA_1, 1 << 2 | 1 << 6);
+        g.write_reg(TEX0_1, (TEXTURE | 1 << 14 | PSMT8 << 20) as u64 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35 | (PALETTE as u64) << 37 | 1 << 61);
+        g.write_reg(PRIM, (PRIM_TRIANGLE_STRIP | 1 << 4 | 1 << 6 | 1 << 8) as u64);
+        for (x, y) in [(0, 0), (SIDE, 0), (0, SIDE), (SIDE, SIDE)] {
+            g.write_reg(UV, (x * 16) as u64 | ((y * 16) as u64) << 16);
+            g.write_reg(XYZ2, (x * 16) as u64 | ((y * 16) as u64) << 16);
+        }
+        both.flush();
+        let cuts = &both.canvas.rec.canvas.cuts;
+        assert!(!cuts.is_empty() && cuts.iter().all(|c| (c.look & canvas::SHADED != 0) == shaded), "highest alpha {highest:x}");
+        let d = both.differ(PSMZ24, [2; 2]);
+        assert!(d[0] < 1.0, "highest alpha {highest:x}: {d:.2?} of 1000 samples");
+    }
+}
+
+/// A picture is often shorter than the texture that names it, and the buffer
+/// drawn on comes right behind it. Sprites that read only the picture then
+/// go together, and the depth buffer has no part in what never passes the
+/// alpha test. Beyond that a fixed level of detail makes no mipmap.
+#[test]
+fn a_picture_ends_before_the_buffer_behind_it() {
+    let draw = |g: &mut Gs, rows: u32, level: u64| {
+        // 128 x 64 pixels in pages 0 to 3, as a texture of 128 x 128.
+        plain_state(g, 4, PSMCT32, 0);
+        g.write_reg(ZBUF_1, (DEPTH | 1 << 24) as u64);
+        g.write_reg(TEST_1, 1 | 1 << 12 | 1 << 16 | 1 << 17);
+        g.write_reg(CLAMP_1, 0);
+        g.write_reg(TEX1_1, 2 << 2 | 1 << 5 | 5 << 6 | level << 32);
+        g.write_reg(MIPTBP1_1, 4 * 32 | 1 << 14 | (5 * 32) << 20 | 1 << 34);
+        g.write_reg(TEX0_1, (WIDTH << 14 | PSMCT32 << 20) as u64 | 7 << 26 | 7 << 30 | 1 << 34 | 1 << 35);
+        g.write_reg(PRIM, (PRIM_SPRITE | 1 << 4 | 1 << 8) as u64);
+        for x in (0..64).step_by(16) {
+            for (px, py, u, v) in [(x, 0, x * 2, 0), (x + 16, 32, x * 2 + 32, rows)] {
+                g.write_reg(UV, (u * 16) as u64 | ((v * 16) as u64) << 16);
+                g.write_reg(XYZ2, (px * 16) as u64 | ((py * 16) as u64) << 16);
+            }
+        }
+    };
+    for (rows, level, batches) in [(64, 0, 1), (64, 0xff0, 1), (128, 0, 4), (64, 16, 4)] {
+        let mut g = Gs::new();
+        g.events = Some(Vec::new());
+        draw(&mut g, rows, level);
+        let mut r = record::Recorder::new();
+        (r.relaxed, r.scaled_only, r.canvas.on) = (true, true, true);
+        r.begin(4);
+        g.events.take().unwrap().iter().for_each(|e| r.event(e));
+        r.end();
+        assert_eq!(r.stat_batches, batches, "{rows} rows, level {level:x}");
+        let meshes: Vec<_> = r.ops.iter().filter(|o| o.kernel == Kernel::Mesh).collect();
+        assert!(meshes.iter().all(|o| o.p[9] == 0), "a depth buffer for {rows} rows");
+        if batches == 1 { assert_eq!((meshes.len(), r.canvas.cuts.len()), (1, 1)); }
+    }
+    for k in [2, 4] {
+        let Some(mut both) = Both::new(k) else { return };
+        draw(&mut both.gs, 64, 0);
+        both.flush();
+        assert_eq!(both.differ(PSMZ24, [1; 2]), [0.0; 3], "scale {k}");
+    }
+}
+
 /// Work on whole pages of what is on the canvas needs no kernel.
 #[test]
 fn whole_pages_stay_on_the_canvas() {
@@ -546,10 +781,12 @@ fn flat_panels_fill_whole_pixels() {
 }
 
 /// Shadow volumes count their layers in a picture: up for a front, down for a
-/// back, whichever comes first, in sums that wrap around.
+/// back, whichever comes first, in sums that wrap around. They may leave the
+/// alpha alone, write the same all over or each its own, and be in several
+/// contexts.
 #[test]
 fn layers_are_counted_in_any_order() {
-    for (k, start) in [(2, 0u64), (3, 0), (4, 0x80), (4, 0), (8, 0x7f)] {
+    for (k, start, alphas) in [(2, 0u64, 0), (3, 0, 0), (4, 0x80, 0), (4, 0, 0), (8, 0x7f, 0), (2, 0, 1), (4, 0, 1), (4, 0, 2), (4, 0, 3), (8, 0, 3)] {
         let Some(mut both) = Both::new(k) else { return };
         both.start(0);
         let mut r = Rng(start + k as u64);
@@ -560,7 +797,7 @@ fn layers_are_counted_in_any_order() {
         sprite(g, [0, 0, SIDE, SIDE], None, 0);
         for part in 0..3 {
             let g = &mut both.gs;
-            plain_state(g, FRAMES[0], PSMCT32, 0xff00_0000);
+            plain_state(g, FRAMES[0], PSMCT32, if alphas == 0 { 0xff00_0000 } else { 0 });
             g.write_reg(TEST_1, 1 << 16 | 2 << 17);
             g.write_reg(COLCLAMP, 0);
             g.write_reg(ALPHA_1, 2 << 2 | 2 << 4 | 1 << 6 | 0x80 << 32);
@@ -574,15 +811,17 @@ fn layers_are_counted_in_any_order() {
             let count = faces.len();
             for i in 0..count { faces.swap(i, r.below(count as u32) as usize); }
             g.write_reg(PRIM, (PRIM_TRIANGLE | 1 << 6) as u64);
-            for (color, corners) in faces {
-                g.write_reg(RGBAQ, color | 0x80 << 24);
+            for (i, (color, corners)) in faces.into_iter().enumerate() {
+                let alpha = match alphas { 0 | 1 => 0x80, 2 => 0x40 + (i as u64 / 7) * 9, _ => r.below(3) as u64 * 0x33 };
+                if alphas != 0 { g.write_reg(SCISSOR_1, (SIDE - 1 - r.below(2)) as u64 * 0x1_0000_0001 << 16); }
+                g.write_reg(RGBAQ, color | alpha << 24);
                 for v in corners { g.write_reg(XYZ2, v); }
             }
             if part == 1 { both.flush(); }
         }
         both.flush();
         assert!(both.canvas.rec.canvas.drawn() > 0);
-        assert_eq!(both.differ(PSMZ24, [0; 2]), [0.0; 3], "scale {k}, from {start:x}");
+        assert_eq!(both.differ(PSMZ24, [0; 2]), [0.0; 3], "scale {k}, from {start:x}, alphas {alphas}");
     }
 }
 
@@ -624,4 +863,21 @@ fn the_short_way_records_the_same() {
         };
         assert!(record(false) == record(true), "scene {seed}");
     }
+}
+
+#[test]
+fn the_triangles_of_a_strip_lie_beside_each_other() {
+    let strip = [[0, 0], [160, 16], [0, 320], [176, 300], [16, 640]];
+    let of = |n: usize| [strip[n], strip[n + 1], strip[n + 2]];
+    for a in 0..3 {
+        for b in 0..3 { assert_eq!(canvas::beside(&of(a), &of(b)), a != b, "{a} {b}"); }
+    }
+    // Turned around, folded over its edge, inside of it, a line.
+    let one = of(0);
+    assert!(canvas::beside(&[one[2], one[1], one[0]], &of(1)));
+    assert!(!canvas::beside(&one, &[strip[1], strip[2], [20, 60]]));
+    assert!(!canvas::beside(&one, &[[20, 60], [40, 60], [20, 90]]));
+    assert!(canvas::beside(&one, &[[20, 60], [40, 80], [60, 100]]));
+    // Boxes over each other, triangles apart.
+    assert!(canvas::beside(&[[0, 0], [160, 0], [0, 160]], &[[160, 160], [160, 16], [16, 160]]));
 }

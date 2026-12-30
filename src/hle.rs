@@ -35,6 +35,20 @@ use aruanps2_ee::EeRegs;
 
 use crate::bus::Bus;
 
+/// A system call that only returns a value or counts a semaphore, see
+/// [`EeHle::plain_call`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlainCall {
+    pub result: i32,
+    /// What it adds to the count of the semaphore in its first argument.
+    pub count: Option<i32>,
+    /// Service time, as [`Bus`] charges it.
+    pub cycles: u32,
+    /// The word of main memory that is zero as long as the game has no
+    /// handler of its own for this call.
+    pub handler: u32,
+}
+
 pub trait EeHle: Send {
     /// Called before every EE instruction; `true` = handled (see the
     /// module docs). Keep the common path cheap: compare `cpu.pc` with
@@ -45,6 +59,12 @@ pub trait EeHle: Send {
     /// How many of the next steps before the clock `end` only let time pass
     /// (an idle address), and the cycles each takes on top of its own one.
     fn idle_steps(&self, _cpu: &EeRegs, _end: u64) -> (u64, u32) { (0, 0) }
+    /// What the system call `num` with the first argument `arg` does now, if
+    /// it is a plain one. `moved`: how far the count of the semaphore `arg`
+    /// is from the one in here. For loops that are proven, not executed.
+    fn plain_call(&self, _num: i32, _arg: u32, _moved: i32) -> Option<PlainCall> { None }
+    /// `calls` plain calls were made and moved these semaphores' counts.
+    fn made_plain_calls(&mut self, _calls: u64, _counts: &[(u32, i32)]) {}
     /// Start of each vertical blank (after the machine raised VBON).
     fn vblank(&mut self, _bus: &mut Bus, _scratchpad: &mut [u8]) {}
     fn save(&self, _w: &mut Writer) {}

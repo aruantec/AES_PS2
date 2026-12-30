@@ -1222,6 +1222,10 @@ impl IopKernel {
                 cands.into_iter().find(|&a| fits(&self.k, a))
             }
         };
+        if self.trace {
+            let (free, max) = (self.free_total(), self.free_max());
+            eprintln!("iopk alloc {size:#x} mode {mode} -> {:#x}, {free:#x} free in all, {max:#x} in one", at.unwrap_or(0));
+        }
         let Some(a) = at else { return 0 };
         let i = self.k.blocks.partition_point(|b| b.addr < a);
         self.k.blocks.insert(i, Block { addr: a, size });
@@ -1230,6 +1234,9 @@ impl IopKernel {
 
     pub fn free(&mut self, addr: u32) -> i32 {
         let a = addr & 0x1F_FFFF;
+        if self.trace {
+            eprintln!("iopk free {a:#x}");
+        }
         match self.k.blocks.iter().position(|b| b.addr == a) {
             Some(i) => {
                 self.k.blocks.remove(i);
@@ -1252,6 +1259,19 @@ impl IopKernel {
             last = b.addr + b.size;
         }
         best.max(HEAP_END - last)
+    }
+
+    /// Start of the block around this address, with the top bit set if it is free.
+    pub fn block_top(&self, addr: u32) -> u32 {
+        let a = addr & 0x1F_FFFF;
+        let block = self.k.blocks.iter().find(|b| (b.addr..b.addr + b.size).contains(&a));
+        block.map_or(a | 0x8000_0000, |b| b.addr)
+    }
+
+    /// Size of the block that starts here.
+    pub fn block_size(&self, addr: u32) -> u32 {
+        let a = addr & 0x1F_FFFF;
+        self.k.blocks.iter().find(|b| b.addr == a).map_or(0, |b| b.size)
     }
 
     // ---- ids / events -------------------------------------------------------

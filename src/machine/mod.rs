@@ -125,7 +125,8 @@ const STATE_MAGIC: &[u8; 8] = b"APS2ST01";
 /// Version 4 had only the EE view, so it starts with no lines tracked.
 /// 6: manual SPU2 DMA finish cycles.
 /// 7: real-BIOS fast-quantum latch.
-const STATE_VERSION: u32 = 7;
+/// 8: the clock of a real machine, behind that of a faster one.
+const STATE_VERSION: u32 = 8;
 /// Savestates before manual SPU2 DMA timing. Version 5 also stored dirty lines.
 const STATE_VERSION_LINES: u32 = 5;
 
@@ -450,6 +451,9 @@ pub struct Ps2 {
     /// game ([`crate::patches`]; not state).
     product: Option<String>,
     patches: Vec<Patch>,
+    /// The console speed they got last, and the most they can get.
+    asked_speed: u32,
+    speed_limit: u32,
     #[cfg(target_arch = "x86_64")]
     pub(crate) jit: crate::jit::Cache,
     #[cfg(target_arch = "x86_64")]
@@ -551,6 +555,8 @@ impl Ps2 {
             bios_fast_quantum: false,
             product: None,
             patches: Vec::new(),
+            asked_speed: 1,
+            speed_limit: 8,
             #[cfg(target_arch = "x86_64")]
             jit: crate::jit::Cache::ee(_firmware),
             #[cfg(target_arch = "x86_64")]
@@ -1372,16 +1378,26 @@ impl Ps2 {
     /// SPU2's output with the real IOP, else silence of exactly the
     /// elapsed length (HLE IOP, or nothing produced yet).
     pub fn take_audio(&mut self) -> Vec<i16> {
-        let due = self.ee.cycles / EE_PER_SAMPLE;
+        self.take_sound(crate::spu2::Spu2::take_audio)
+    }
+
+    /// The same sound before it is cut to 16 bits: a loud mix goes past them.
+    /// For front ends that turn peaks down instead. Take one or the other.
+    pub fn take_open_audio(&mut self) -> Vec<i32> {
+        self.take_sound(crate::spu2::Spu2::take_open_audio)
+    }
+
+    fn take_sound<T: Clone + Default>(&mut self, take: fn(&mut crate::spu2::Spu2) -> Vec<T>) -> Vec<T> {
+        let due = self.bus.pace.base(self.ee.cycles) / EE_PER_SAMPLE;
         let n = due.saturating_sub(self.audio_done);
         self.audio_done = due;
         if let Some(r) = self.iop.as_real() {
-            let a = r.hw.spu2.0.take_audio();
+            let a = take(&mut r.hw.spu2.0);
             if !a.is_empty() {
                 return a;
             }
         }
-        vec![0; n as usize * 2]
+        vec![T::default(); n as usize * 2]
     }
 
     /// Pad input: `buttons` active HIGH (1 = pressed) with the
@@ -1427,6 +1443,38 @@ impl Ps2 {
         std::mem::take(&mut self.prof)
     }
 
+    /// How much faster than a real one the machine computes (EE, vector units
+    /// and DMA), 1 to 8. The picture rate and the sound stay as they are, so
+    /// games that do not finish a picture in time get more of them done.
+    pub fn set_console_speed(&mut self, rate: u32) {
+        let rate = u64::from(rate.clamp(1, 8));
+        if rate == self.bus.pace.rate { return; }
+        self.settle_iop();
+        self.bus.pace.turn(rate, self.synced);
+        self.bus.timers.rate = rate;
+    }
+
+    /// The console speed the patches ask for.
+    pub fn wanted_console_speed(&self) -> u32 {
+        self.patches.iter().filter(|p| p.enabled).map(|p| p.console).max().unwrap_or(1)
+    }
+
+    /// The most they get from the next run on. A PC that cannot keep up lets
+    /// the game leave out pictures that way, as on a real console, instead
+    /// of slowing everything down.
+    pub fn limit_console_speed(&mut self, most: u32) {
+        self.speed_limit = most.max(1);
+    }
+
+    /// The speed of the console as the patches want it, once a game runs.
+    fn follow_patches(&mut self) {
+        let speed = if self.bios_boot_timing() { 1 } else { self.wanted_console_speed().min(self.speed_limit) };
+        if speed != self.asked_speed {
+            self.asked_speed = speed;
+            self.set_console_speed(speed);
+        }
+    }
+
     /// Runs one video field; returns right after V-BLANK start.
     pub fn run_frame(&mut self) {
         let t = Instant::now();
@@ -1446,6 +1494,7 @@ impl Ps2 {
     }
 
     fn run_to(&mut self, end: u64, stop_at_vblank: bool) {
+        self.follow_patches();
         // Public callers can edit VU memory between runs. Within dispatch
         // only MPG and bus writes change micro RAM, both bump micro_gen.
         #[cfg(target_arch = "x86_64")]
@@ -1543,7 +1592,7 @@ impl Ps2 {
         if tick<last && self.can_defer_iop() {
             let idle=self.iop.idle_cycles();
             if idle!=0 {
-                let span=idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum();
+                let span=(idle*self.bus.pace.rate).div_ceil(self.quantum()/IOP_DIV)*self.quantum();
                 tick=last.min(now+span);
             }
         }
@@ -1596,7 +1645,7 @@ impl Ps2 {
             let (int0, int1) = (self.bus.intc.int0(), self.bus.dmac.int1());
             if self.ee.sample_lines(int0, int1)
                 || !self.wait.holds(now, &mut self.bus, &self.ee.scratchpad[..]) { break; }
-            let left = self.wait.limit - (now - start);
+            let left = self.wait.limit.saturating_sub(now - start);
             let mut deadline = self.service_point::<PROFILE>(now, end);
             // The loop may watch VIF1 work off what it has.
             let edge = self.bus.pipe.as_ref().filter(|p| p.on && self.wait.devices).map_or(u64::MAX, |p| p.edge(now));
@@ -1605,19 +1654,22 @@ impl Ps2 {
             // A register that may change in the middle of the slice.
             if self.wait.reads_gif() && self.bus.kicks_pending() { break; }
             let mut last = deadline;
-            // Nothing the EE could see happens for whole service intervals:
-            // the same window a native chain may cross.
-            if !(self.wait.devices && self.bus.vu1.running()) {
+            if self.wait.calls() {
+                // The EE completes the call it is in.
+                last = start + self.wait.stop(deadline - start);
+            } else if !(self.wait.devices && self.bus.vu1.running()) {
+                // Nothing the EE could see happens for whole service
+                // intervals: the same window a native chain may cross.
                 let limit = end.min(self.video.next).min(now + left).min(edge);
                 let horizon = self.native_horizon(deadline, limit);
                 last = last.max(now + (horizon - now) / self.quantum() * self.quantum());
             }
             self.bus.kick = false;
             self.wait.store(last - start, &mut self.bus, &mut self.ee.scratchpad[..]);
-            if last > deadline {
+            if last > deadline && !self.wait.calls() {
                 self.catch_up::<PROFILE>(now, deadline, last);
             } else {
-                self.retire_devices::<PROFILE>(deadline);
+                self.retire_devices::<PROFILE>(last);
             }
             now = last;
         }
@@ -1741,7 +1793,7 @@ impl Ps2 {
     fn can_defer_iop(&self)->bool {
         let b=&self.bus;
         !b.sif.sbus_to_iop && b.sif.fifo1.is_empty() && b.sif.fifo0.is_empty()
-            && self.iop.cycles()==self.synced/IOP_DIV && b.cdvd.quiescent()
+            && self.iop.cycles()==b.pace.base(self.synced)/IOP_DIV && b.cdvd.quiescent()
     }
 
     /// Only private EE work can cross the next device boundary. Exclude
@@ -1784,7 +1836,7 @@ impl Ps2 {
             let idle=if limit>end+self.quantum() && self.can_defer_iop() {
                 self.iop.idle_cycles()
             } else {0};
-            end.saturating_add(self.quantum().max(idle.div_ceil(self.quantum()/IOP_DIV)*self.quantum()))
+            end.saturating_add(self.quantum().max((idle*b.pace.rate).div_ceil(self.quantum()/IOP_DIV)*self.quantum()))
         } else { limit };
         let wake = wake.min(piped.map_or(u64::MAX, |p| p.next));
         wake.min(limit).min(now.saturating_add(b.timers.interrupt_distance())).max(end)
@@ -2010,14 +2062,14 @@ impl Ps2 {
     /// the SIF has something for it.
     pub(crate) fn iop_due(&self, now: u64) -> bool {
         let b = &self.bus;
-        now.saturating_sub(self.iop.cycles() * IOP_DIV) >= self.quantum()
+        b.pace.base(now).saturating_sub(self.iop.cycles() * IOP_DIV) * b.pace.rate >= self.quantum()
             || b.sif.sbus_to_iop || !b.sif.fifo1.is_empty() || !b.sif.fifo0.is_empty()
             || b.dma_requests() & (1 << dmac::CH_SIF0 | 1 << dmac::CH_SIF1 | 1 << dmac::CH_SIF2) != 0
     }
 
     /// The IOP at the last service point.
     fn settle_iop(&mut self) {
-        if self.iop.cycles() < self.synced / IOP_DIV {
+        if self.iop.cycles() < self.bus.pace.base(self.synced) / IOP_DIV {
             self.run_iop(self.synced);
             self.lines();
         }
@@ -2349,11 +2401,12 @@ impl Ps2 {
         #[cfg(feature="observe")]
         if let Some(pc) = self.iop.observed_pc() { observe!(IopBoundary {pc, cycle:self.iop.cycles()}); }
         timed!(crate::observe::Activity::Iop);
+        let to = self.bus.pace.base(now) / IOP_DIV;
         let mut ctx = Self::iop_ctx(&mut self.bus, self.disc.as_mut(), &mut self.pads);
         #[cfg(target_arch="x86_64")]
-        self.iop.run_scheduled(now/IOP_DIV,&mut ctx);
+        self.iop.run_scheduled(to, &mut ctx);
         #[cfg(not(target_arch="x86_64"))]
-        self.iop.run(now / IOP_DIV, &mut ctx);
+        self.iop.run(to, &mut ctx);
     }
 
     fn start_field(&mut self) {
@@ -2405,7 +2458,8 @@ impl Ps2 {
         b.gs.hsync();
         self.iop.hblank();
         let (num, den) = if self.video.pal { LINE_PAL } else { LINE_NTSC };
-        let total = self.video.frac + num;
+        let rate = self.bus.pace.rate;
+        let total = self.video.frac + num * rate;
         self.video.frac = total % den;
         self.video.line_end = at + total / den;
         let hb = if self.video.pal {
@@ -2413,7 +2467,7 @@ impl Ps2 {
         } else {
             HBLANK_EE_NTSC
         };
-        self.video.next = at + hb;
+        self.video.next = at + hb * rate;
         self.video.in_hblank = true;
         self.lines();
         vblank
@@ -2521,6 +2575,7 @@ impl Ps2 {
         }
         self.bus.dcache.save(&mut w);
         w.bool(self.bios_fast_quantum);
+        w.u64(self.bus.pace.base(self.synced));
         w.buf
     }
 
@@ -2556,7 +2611,7 @@ impl Ps2 {
         }
         let mut r = Reader::new(&data[8..]);
         let v = r.u32()?;
-        if !matches!(v, 4 | 5 | 6 | STATE_VERSION) {
+        if !matches!(v, 4..=STATE_VERSION) {
             return Err(format!("AruanPS2 savestate version {v} is not supported"));
         }
         let mut ee = Ee::new();
@@ -2598,11 +2653,13 @@ impl Ps2 {
             let now = bus.clock();
             bus.dcache.restore_state(&mut r, now)?;
         }
-        let bios_fast_quantum = if v >= STATE_VERSION { r.bool()? } else { false };
+        let bios_fast_quantum = if v >= 7 { r.bool()? } else { false };
+        // Before there was a faster console, both clocks were the same.
+        let base = if v >= 8 { r.u64()? } else { synced };
         if r.remaining() != 0 {
             return Err("savestate: trailing data".into());
         }
-        if synced > ee.cycles {
+        if synced > ee.cycles || base > synced {
             return Err("savestate: bad schedule".into());
         }
         self.reclaim();
@@ -2626,6 +2683,9 @@ impl Ps2 {
             h.after_load(&mut ee, &mut bus);
             bus.hle = Some(h);
         }
+        // The rate is a setting of the host, not machine state.
+        bus.pace = crate::timer::Pace::at(self.bus.pace.rate, synced, base);
+        bus.timers.rate = self.bus.pace.rate;
         self.ee = ee;
         self.bus = bus;
         self.iop = iop;
@@ -2649,7 +2709,7 @@ impl Ps2 {
         }
         // Audio already handed out is not machine state: start counting
         // from the loaded time.
-        self.audio_done = self.ee.cycles / EE_PER_SAMPLE;
+        self.audio_done = self.bus.pace.base(self.ee.cycles) / EE_PER_SAMPLE;
         self.synced = synced;
         self.gs_irq = gs_irq;
         self.bios_fast_quantum = bios_fast_quantum;

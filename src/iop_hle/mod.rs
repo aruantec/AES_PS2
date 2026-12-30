@@ -762,7 +762,7 @@ impl IopHle {
                 _ => Reply::words(&[0, 0]),
             },
             SID_IOPHEAP => match fno {
-                1 => {
+                1 | 4 => {
                     let size = (w(0) + 63) & !63;
                     let a = self.heap_next;
                     if a + size > HEAP_END {

@@ -41,7 +41,16 @@ fn cpix(c: u32, vck: u32, line: u32, sx: u32, sy: u32) -> u32 {
     let by = cv(c, 10u) * k + ((line - cv(c, 1u)) * k + sy * pr(6u)) / (cv(c, 3u) + 1u);
     let psm = cv(c, 8u);
     let l = locate(psm, cv(c, 6u) * 32u, cv(c, 7u), bx / k, by / k);
-    return fb_color((word(l.w, (by % k) * k + bx % k, k) >> l.sh) & l.mask, psm);
+    let raw = (word(l.w, (by % k) * k + bx % k, k) >> l.sh) & l.mask;
+    if k > 1u && fb_is16(psm) {
+        return undithered(psm, cv(c, 6u) * 32u, cv(c, 7u), raw, bx, by, k) | (fb_color(raw, psm) & 0xFF000000u);
+    }
+    return fb_color(raw, psm);
+}
+
+// Of the sample planes, for `undithered`.
+fn plane_word(w: u32, j: u32) -> u32 {
+    return word(w, j, pr(2u));
 }
 
 fn merge_channel(c1: u32, bg: u32, a: u32) -> u32 {

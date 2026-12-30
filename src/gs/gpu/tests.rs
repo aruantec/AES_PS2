@@ -1429,6 +1429,72 @@ fn hi_res_pcrtc_matches_the_cpu_reference() {
     }
 }
 
+/// Dithering at k x is finer than the pixels of a window. Shown as it is, the
+/// picture gets stripes when it is made smaller.
+#[test]
+fn a_dithered_picture_is_shown_in_even_colors() { dithered(None); }
+
+/// The same for games that show a copy in 32 bits, as large or stretched.
+#[test]
+fn a_copy_of_a_dithered_picture_has_even_colors() {
+    for (width, linear) in [(64, false), (64, true), (48, false), (48, true)] { dithered(Some((width, linear))); }
+}
+
+fn dithered(copy: Option<(u64, bool)>) {
+    for k in [2u32, 3, 4, 8] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.set_scale(k);
+        if p.gpu.scale() != k { continue; }
+        let g = &mut p.gs;
+        g.write_reg(FRAME_1, 1 << 16 | (PSMCT16 as u64) << 24);
+        g.write_reg(ZBUF_1, 96 | 1 << 32);
+        g.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
+        g.write_reg(TEST_1, 1 << 16 | 1 << 17);
+        // The usual matrix, -4 to 3.
+        g.write_reg(DIMX, 0x5172_6240_4273_5061);
+        g.write_reg(DTHE, 1);
+        g.write_reg(COLCLAMP, 1);
+        g.write_reg(PRIM, PRIM_SPRITE as u64);
+        for (color, x) in [(0x80_64_4D_3Bu64, 0u64), (0x80_20_C2_96, 32)] {
+            g.write_reg(RGBAQ, color);
+            g.write_reg(XYZ2, x << 4);
+            g.write_reg(XYZ2, (x + 32) << 4 | (64 << 4) << 16);
+        }
+        let mut c = Crtc { dispfb1: 1 << 9 | (PSMCT16 as u64) << 15, ..crtc_64() };
+        if let Some((width, linear)) = copy {
+            c.dispfb1 = 4 | 1 << 9;
+            g.write_reg(FRAME_1, 4 | 1 << 16);
+            g.write_reg(TEX0_1, 1 << 14 | (PSMCT16 as u64) << 20 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+            g.write_reg(TEX1_1, if linear { 3 << 5 } else { 0 });
+            g.write_reg(CLAMP_1, 1 | 1 << 2);
+            g.write_reg(PRIM, PRIM_SPRITE as u64 | 1 << 4 | 1 << 8);
+            let half = if linear { 8 } else { 0 };
+            g.write_reg(UV, half | half << 16);
+            g.write_reg(XYZ2, 0);
+            g.write_reg(UV, (width << 4) + half | ((64 << 4) + half) << 16);
+            g.write_reg(XYZ2, 64 << 4 | (64 << 4) << 16);
+        }
+        p.flush();
+        assert!(p.gpu.present(&c, &PresentOpts::default()));
+        let pic = p.gpu.finish().unwrap();
+        // A stretched copy has the border between the colors further right.
+        let (left, right) = if copy.is_none() { (0..32, 32..64) } else { (0..30, 46..60) };
+        for (part, want) in [(left, [0x3B, 0x4D, 0x64]), (right, [0x96, 0xC2, 0x20])] {
+            let at = |x: u32, y: u32| pic.pixels[(y * pic.w as u32 + x) as usize];
+            let first = at(part.start * k, 0);
+            for y in 0..60 * k {
+                for x in part.start * k..part.end * k {
+                    assert_eq!(at(x, y), first, "k {k}, {copy:?}: uneven at {x} {y}");
+                }
+            }
+            for (i, w) in want.into_iter().enumerate() {
+                let have = (first >> (16 - 8 * i) & 0xFF) as i32;
+                assert!((have - w).abs() <= 6, "k {k}: {first:06x}, channel {i} should be near {w:02x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn hi_res_pcrtc_clips_the_union_to_the_video_raster() {
     // The GPU PCRTC's CPU twin follows the same raster limit as
@@ -2248,6 +2314,92 @@ fn colours_and_depths_just_below_a_step_match_software() {
             if step % 4 == 3 {
                 p.check(&format!("seed {seed} k {k} step {step}"));
             }
+        }
+    }
+}
+
+/// A line thinner than a native pixel stays one line in a picture made half
+/// as large twice. The filter looks at two native texels each time: with one
+/// sample of each the line would come out twice, side by side, or be lost.
+#[test]
+fn a_thin_line_stays_one_in_a_shrunk_picture() {
+    for (k, canvas) in [(4u32, false), (8, false), (4, true), (8, true)] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.rasterize = canvas;
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(TEX1_1, 1 | 1 << 5);
+        let sprite = |g: &mut Gs, page: u64, width: u64, side: u64, x: [u64; 2], shift: u64, uv: Option<u64>, color: u64| {
+            g.write_reg(FRAME_1, page | width << 16);
+            g.write_reg(XYOFFSET_1, shift * 0x1_0000_0001);
+            g.write_reg(SCISSOR_1, (side - 1) << 16 | (side - 1) << 48);
+            g.write_reg(PRIM, PRIM_SPRITE as u64 | u64::from(uv.is_some()) << 4 | 1 << 8);
+            g.write_reg(RGBAQ, color | 0x8000_0000);
+            g.write_reg(UV, 0);
+            g.write_reg(XYZ2, x[0]);
+            g.write_reg(UV, uv.unwrap_or(0) * 0x10001);
+            g.write_reg(XYZ2, x[1] | side * 16 << 16);
+        };
+        sprite(g, 0, 2, 128, [0, 128 * 16], 0, None, 0);
+        // Between two native samples: half a pixel wide.
+        sprite(g, 0, 2, 128, [48 * 16 + 4, 48 * 16 + 12], 0, None, 0xFF_FFFF);
+        g.write_reg(TEX0_1, 2 << 14 | 7 << 26 | 7 << 30 | 1 << 34 | 1 << 35);
+        sprite(g, 32, 1, 64, [0, 64 * 16], 0, Some(128 * 16), 0x80_8080);
+        g.write_reg(TEX0_1, 32 * 32 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        sprite(g, 40, 1, 32, [0, 32 * 16], 0, Some(64 * 16), 0x80_8080);
+        p.check("a line shrunk twice");
+        let planes = p.gpu.read_planes();
+        let row: Vec<u32> = (0..32 * k).map(|x| {
+            let a = 40 * 2048 + crate::gs::swizzle::addr_psmct32(0, 1, x / k, 8);
+            planes[a * (k * k) as usize + (x % k) as usize] & 255
+        }).collect();
+        let seen: Vec<usize> = (0..row.len()).filter(|&i| row[i] > 8).collect();
+        println!("k {k} canvas {canvas}: {:?}", &row[(9 * k) as usize..(14 * k) as usize]);
+        assert!(!seen.is_empty() && seen.windows(2).all(|w| w[1] == w[0] + 1), "k {k}, canvas {canvas}: {seen:?}");
+    }
+}
+
+/// A drawn picture made half as large twice, as effects do before they blur
+/// it: each step takes the mean of 2 x 2 native pixels. At k x every sample
+/// plane takes the same mean a little further on, so that an edge becomes an
+/// even slope. Planes that keep single samples show up as stripes in whatever
+/// is made of the small picture.
+#[test]
+fn shrunk_pictures_average_native_pixels_at_every_scale() {
+    for (k, canvas) in [(2u32, false), (4, false), (2, true), (4, true)] {
+        let Some(mut p) = Pair::new(1, false) else { return };
+        p.gpu.rasterize = canvas;
+        p.gpu.set_scale(k);
+        let g = &mut p.gs;
+        g.write_reg(TEX1_1, 1 | 1 << 5); // LCM, K = 0: magnify, MMAG linear
+        let sprite = |g: &mut Gs, page: u64, width: u64, side: u64, from: u64, uv: Option<u64>, color: u64| {
+            g.write_reg(FRAME_1, page | width << 16);
+            g.write_reg(SCISSOR_1, (side - 1) << 16 | (side - 1) << 48);
+            g.write_reg(PRIM, PRIM_SPRITE as u64 | u64::from(uv.is_some()) << 4 | 1 << 8);
+            g.write_reg(RGBAQ, color | 0x8000_0000);
+            g.write_reg(UV, 0);
+            g.write_reg(XYZ2, from);
+            g.write_reg(UV, uv.unwrap_or(0) * 0x10001);
+            g.write_reg(XYZ2, side * 16 * 0x10001);
+        };
+        sprite(g, 0, 2, 128, 0, None, 0);
+        sprite(g, 0, 2, 128, 48 * 16, None, 0xFF_FFFF);
+        // 128 at page 0 to 64 at page 32 to 32 at page 40.
+        g.write_reg(TEX0_1, 2 << 14 | 7 << 26 | 7 << 30 | 1 << 34 | 1 << 35);
+        sprite(g, 32, 1, 64, 0, Some(128 * 16), 0x80_8080);
+        g.write_reg(TEX0_1, 32 * 32 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        sprite(g, 40, 1, 32, 0, Some(64 * 16), 0x80_8080);
+        p.check("shrunk twice");
+        let planes = p.gpu.read_planes();
+        let row = |page: usize, y: u32, n: u32| -> Vec<i32> { (0..n * k).map(|x| {
+            let a = page * 2048 + crate::gs::swizzle::addr_psmct32(0, 1, x / k, y);
+            (planes[a * (k * k) as usize + (x % k) as usize] & 255) as i32
+        }).collect() };
+        for (page, side, wide) in [(32, 64, 2), (40, 32, 4)] {
+            let r = row(page, 8, side);
+            println!("k {k} canvas {canvas} page {page}: {:?}", &r[(48 / wide - 2) as usize * k as usize..][..5 * k as usize]);
+            let step = r.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap_or(0);
+            assert!(step <= 255 / wide.min(k as i32) + 3, "k {k}, canvas {canvas}: a step of {step} in a picture {wide} times smaller");
         }
     }
 }

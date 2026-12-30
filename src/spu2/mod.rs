@@ -44,6 +44,8 @@ pub struct Spu2 {
     /// Samples produced since power-on.
     ticks: u64,
     audio: Vec<i16>,
+    /// The same sound before it is cut to 16 bits.
+    open: Vec<i32>,
 }
 
 impl Default for Spu2 {
@@ -61,6 +63,7 @@ impl Spu2 {
             cycles: 0,
             ticks: 0,
             audio: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -145,10 +148,10 @@ impl Spu2 {
     /// One 48 kHz output sample.
     fn tick(&mut self) {
         let [c0, c1] = &mut self.cores;
-        let out0 = c0.tick([0, 0], &mut self.mem);
-        let out1 = c1.tick(out0, &mut self.mem);
-        self.audio.push(out1[0] as i16);
-        self.audio.push(out1[1] as i16);
+        let (out0, open0) = c0.tick([0; 2], [0; 2], &mut self.mem);
+        let (out1, open1) = c1.tick(out0, open0, &mut self.mem);
+        self.audio.extend(out1.map(|v| v as i16));
+        self.open.extend(open1);
         self.ticks += 1;
     }
 
@@ -159,7 +162,15 @@ impl Spu2 {
 
     /// Interleaved stereo samples produced since the last call.
     pub fn take_audio(&mut self) -> Vec<i16> {
+        self.open.clear();
         std::mem::take(&mut self.audio)
+    }
+
+    /// The same samples before they are cut to 16 bits: a loud mix goes past
+    /// them. For front ends that turn peaks down instead.
+    pub fn take_open_audio(&mut self) -> Vec<i32> {
+        self.audio.clear();
+        std::mem::take(&mut self.open)
     }
 
     /// Samples produced since power-on.
@@ -221,6 +232,7 @@ impl Spu2 {
         }
         next.ticks = r.u64().map_err(e)?;
         next.audio = std::mem::take(&mut self.audio);
+        next.open = std::mem::take(&mut self.open);
         *self = next;
         Ok(())
     }

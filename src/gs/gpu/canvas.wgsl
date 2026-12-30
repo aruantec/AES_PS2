@@ -208,7 +208,10 @@ fn look_of(at: u32) -> vec4<u32> {
     }
     // Without an alpha of its own a picture passes the test of it.
     let date = select(0u, (te >> 14u) & 3u, cw(38u) == 0u);
-    return vec4<u32>(x, mix_of(attr, cw(33u)) | (date << 22u), cw(46u) & 0xFFFFFFu,
+    // Levels of detail, for an unpacked texture that has them.
+    var levels = 0u;
+    if cw(17u) != 0u && cw(19u) >= 2u && cw(19u) <= 5u { levels = (cw(19u) | (cw(18u) << 3u) | (min(cw(17u), 6u) << 4u)) << 24u; }
+    return vec4<u32>(x, mix_of(attr, cw(33u)) | (date << 22u), (cw(46u) & 0xFFFFFFu) | levels,
         opw(14u) + at - 1u);
 }
 
@@ -232,14 +235,60 @@ fn plain_texel(look: vec4<u32>, id: u32, uv: vec2<i32>, lod: i32) -> vec4<i32> {
         linear = cw(18u);
         if lod > 0 { linear = u32(mn == 1u || mn == 4u || mn == 5u || mn == 7u || (look.x >> 31u) != 0u); }
     }
-    let p = uv - select(vec2<i32>(0), vec2<i32>(8), linear != 0u);
+    return texel_of(look, uv, linear != 0u, vec4<u32>(tw, look.w, modes), size, lo, hi);
+}
+
+// The same out of a texture with levels of detail (`sample`).
+fn level_texel(look: vec4<u32>, id: u32, uv: vec2<i32>, lod: i32) -> vec4<i32> {
+    let how = look.z >> 24u;
+    let most = i32(how >> 4u);
+    let mode = how & 7u;
+    var linear = (how & 8u) != 0u;
+    var level = 0;
+    var part = 0;
+    if lod > 0 {
+        linear = mode >= 4u;
+        if (mode & 1u) == 0u {
+            level = min((lod + 8) >> 4u, most);
+        } else {
+            level = min(lod >> 4u, most);
+            if level < most { part = lod & 15; }
+        }
+    }
+    let tw = (look.x >> 21u) & 15u;
+    let th = (look.x >> 25u) & 15u;
+    let modes = vec2<u32>((look.x >> 17u) & 3u, (look.x >> 19u) & 3u);
+    var lo = vec2<i32>(0);
+    var hi = vec2<i32>(0);
+    if ((modes.x | modes.y) & 2u) != 0u {
+        C = prims[id * PW + 1u] * CW;
+        lo = vec2<i32>(i32(cw(12u)), i32(cw(14u)));
+        hi = vec2<i32>(i32(cw(13u)), i32(cw(15u)));
+    }
+    var out = vec4<i32>(0);
+    for (var n = 0; n < 2; n++) {
+        let l = u32(level + n);
+        let c = texel_of(look, uv >> vec2<u32>(l), linear, vec4<u32>(tw - l, look.w + level_at(1u << (tw + th), l), modes),
+            vec2<i32>(1 << (tw - l), 1 << (th - l)), lo >> vec2<u32>(l), hi >> vec2<u32>(l));
+        if part == 0 { return c; }
+        out += c * select(part, 16 - part, n == 0);
+    }
+    return out >> vec4<u32>(4u);
+}
+
+// The nearest texel or four of them weighed. `at`: the width as a power of
+// two, the first texel, what happens at the edges.
+fn texel_of(look: vec4<u32>, uv: vec2<i32>, linear: bool, at: vec4<u32>, size: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<i32> {
+    let tw = at.x;
+    let modes = at.zw;
+    let p = uv - select(vec2<i32>(0), vec2<i32>(8), linear);
     let i = p >> vec2<u32>(4u);
     let x0 = u32(wrap(i.x, modes.x, size.x, lo.x, hi.x));
-    let y0 = look.w + (u32(wrap(i.y, modes.y, size.y, lo.y, hi.y)) << tw);
+    let y0 = at.y + (u32(wrap(i.y, modes.y, size.y, lo.y, hi.y)) << tw);
     let near = cluts[y0 + x0];
-    if linear == 0u { return unpack(near); }
+    if !linear { return unpack(near); }
     let x1 = u32(wrap(i.x + 1, modes.x, size.x, lo.x, hi.x));
-    let y1 = look.w + (u32(wrap(i.y + 1, modes.y, size.y, lo.y, hi.y)) << tw);
+    let y1 = at.y + (u32(wrap(i.y + 1, modes.y, size.y, lo.y, hi.y)) << tw);
     let right = cluts[y0 + x1];
     let below = cluts[y1 + x0];
     let across = cluts[y1 + x1];
@@ -399,8 +448,10 @@ fn mixed(c: vec4<i32>, look: vec4<u32>, old: f32) -> Dyed {
             let up = select(0, 127, (how & MIX_LESS) != 0u);
             color = vec3<f32>(clamp((sum + up) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255))) * (1.0 / 255.0);
         } else {
-            // The GS rounds down, blending to the nearest.
-            color = max(vec3<f32>(sum) * (1.0 / 128.0) - 0.4, vec3<f32>(0.0)) * (1.0 / 255.0);
+            // The GS rounds down, blending to the nearest: just under half a
+            // step less. Pictures that go on from their own last one add up
+            // whatever is missing here.
+            color = max(vec3<f32>(sum) * (1.0 / 128.0) - 0.48, vec3<f32>(0.0)) * (1.0 / 255.0);
         }
         cover = f32(terms.z * 128 + terms.w * part) * (1.0 / 128.0);
     }
@@ -426,7 +477,8 @@ struct Spot {
     // How to colour a sample (`look_of`).
     @location(3) @interpolate(flat) look: vec4<u32>,
     // Depth: how much a sample further right and further down adds, what
-    // the first sample has, the area to divide by, all 64 bits wide.
+    // the first sample has, the area to divide by, all 64 bits wide. Without
+    // an area all is divided already, with 40 bits below one (`planes`).
     @location(4) @interpolate(flat) slope: vec4<u32>,
     @location(5) @interpolate(flat) plane: vec4<u32>,
     // The lowest depth, 1 / area, and which sample is the first.
@@ -452,6 +504,17 @@ fn corner_beside(at: vec2<i32>, a: vec2<i32>, b: vec2<i32>) -> vec2<i32> {
     if !any(sharp) || all(((at | a | b) & vec2<i32>(15)) == vec2<i32>(0)) { return out; }
     let push = 32 + 32 * abs(at - a) / max(abs(a - b).yx, vec2<i32>(1));
     return out + select(vec2<i32>(0), sign(at - a) * push, sharp);
+}
+
+// n / d with 40 bits below one, less than one of these off. |n| < d << 23.
+fn planes(n: i64, d: i64, inverse: f32) -> i64 {
+    let u = abs(n);
+    let q = share(u, d, inverse);
+    var r = (u - i64(q) * d) << 20u;
+    let high = share(r, d, inverse);
+    r = (r - i64(high) * d) << 20u;
+    let v = (i64(q) << 40u) | (i64(high) << 20u) | i64(share(r, d, inverse));
+    return select(v, -v, n < 0li);
 }
 
 // Instance, bit 0: only what lies beside a flat panel (`beside`). The rest:
@@ -503,9 +566,22 @@ fn mesh_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
     let gx = -(i64(e0.y) * da + i64(e1.y) * db) * i64(1 << s);
     let gy = (i64(e0.x) * da + i64(e1.x) * db) * i64(1 << s);
     let n0 = w0 * da + w1 * db + area * (u2i(z.z) - u2i(low));
+    let inverse = 1.0 / f32(area);
     out.slope = vec4<u32>(halves(gx), halves(gy));
     out.plane = vec4<u32>(halves(n0), halves(area));
-    out.rest = vec4<u32>(low, bitcast<u32>(1.0 / f32(area)), bitcast<u32>(first.x), bitcast<u32>(first.y));
+    out.rest = vec4<u32>(low, bitcast<u32>(inverse), bitcast<u32>(first.x), bitcast<u32>(first.y));
+    // Divided first, a sample needs no division. Each step is less than one
+    // off, so all of them on the way less than `reach`. A quotient that is
+    // no whole number is at least 1 / area below the next one: with `reach`
+    // added, and twice that no more than 1 / area, it rounds down to the same.
+    // (Not beside a panel, where samples lie before the first one.)
+    let last = max(a, max(b, c)) >> vec2<u32>(s);
+    let reach = i64(last.x - first.x + last.y - first.y + 3);
+    let most = area << 23u;
+    if (instance & 1u) == 0u && high - low < 0x1000000u && area < (1li << 31u) && reach * area <= (1li << 39u) && abs(gx) < most && abs(gy) < most && abs(n0) < most {
+        out.slope = vec4<u32>(halves(planes(gx, area, inverse)), halves(planes(gy, area, inverse)));
+        out.plane = vec4<u32>(halves(planes(n0, area, inverse) + reach), 0u, 0u);
+    }
 
     out.look = look_of(instance >> 1u);
     let attr = cw(0u);
@@ -543,7 +619,10 @@ fn share(n: i64, d: i64, inverse: f32) -> u32 {
 fn spot_depth(f: Spot) -> f32 {
     let d = vec2<i32>(f.pos.xy) - bitcast<vec2<i32>>(f.rest.zw);
     var z = f.rest.x;
-    if any(f.slope != vec4<u32>(0u)) {
+    if (f.plane.z | f.plane.w) == 0u {
+        let v = bitcast<u64>(whole(f.plane.xy)) + bitcast<u64>(whole(f.slope.xy)) * u64(bitcast<u32>(d.x)) + bitcast<u64>(whole(f.slope.zw)) * u64(bitcast<u32>(d.y));
+        z += u32(v >> 40u);
+    } else if any(f.slope != vec4<u32>(0u)) {
         let n = whole(f.slope.xy) * i64(d.x) + whole(f.slope.zw) * i64(d.y) + whole(f.plane.xy);
         z += share(n, whole(f.plane.zw), bitcast<f32>(f.rest.y));
     }
@@ -583,13 +662,16 @@ fn spot_color(f: Spot) -> vec4<i32> {
         uv = vec2<i32>(floor(clamp(f.stq.xy / f.stq.z, vec2<f32>(-1.0e9), vec2<f32>(1.0e9)) + 0.01));
     }
     if TEX == 1u {
+        let levels = f.look.z >> 24u != 0u;
         var lod = 0;
-        if ((f.look.x >> 29u) & 3u) == 2u {
+        if levels || ((f.look.x >> 29u) & 3u) == 2u {
             P = id * PW;
             C = pw(1u) * CW;
             lod = lod_of(q);
         }
-        c = tint(plain_texel(f.look, id, uv, lod), c, f.look.x);
+        var texel: vec4<i32>;
+        if levels { texel = level_texel(f.look, id, uv, lod); } else { texel = plain_texel(f.look, id, uv, lod); }
+        c = tint(texel, c, f.look.x);
     } else if TEX != 0u {
         P = id * PW;
         C = pw(1u) * CW;
@@ -767,8 +849,11 @@ const PANE_TIE_Y: u32 = 4u;
 const PANE_FLIP_X: u32 = 8u;
 const PANE_FLIP_Y: u32 = 16u;
 // The texel's alpha is bits 8-15. Or it is not a colour: bits 5-7, 1 a
-// depth, 2 an index in the upper byte, 3 and 4 in its lower and upper half.
+// depth, 2 an index in the upper byte, 3 and 4 in its lower and upper half,
+// 5 a colour whose black is transparent.
 const PANE_ALPHA: u32 = 0x10000u;
+// A picture made smaller (`shrink_axis`).
+const PANE_SHRINK: u32 = 0x20000u;
 
 @vertex
 fn pane_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance: u32) -> Pane {
@@ -779,10 +864,11 @@ fn pane_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
     let fl = pw(3u);
     open_leaf(instance >> 1u);
     var how = (fl & 3u) << 1u | ((fl >> 2u) & 3u) << 3u;
+    if (fl & 512u) != 0u { how |= PANE_SHRINK; }
     let filter_mode = (t.look.x >> 29u) & 3u;
     if filter_mode == 1u || (filter_mode == 2u && linear_at(lod_of(vq(0u)))) { how |= PANE_LINEAR; }
     switch cw(3u) {
-        case 0x01u: { how |= PANE_ALPHA | cw(43u) << 8u; }
+        case 0x01u: { how |= select(PANE_ALPHA | cw(43u) << 8u, 5u << 5u, cw(44u) != 0u); }
         case 0x30u, 0x31u: { how |= 1u << 5u; }
         case 0x1Bu: { how |= 2u << 5u; }
         case 0x24u: { how |= 3u << 5u; }
@@ -798,6 +884,9 @@ fn pane_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
         t0 = vec2<f32>(bitcast<f32>(vs(0u)), bitcast<f32>(vt(0u))) * size;
         t1 = vec2<f32>(bitcast<f32>(vs(1u)), bitcast<f32>(vt(1u))) * size;
     }
+    // From the texture's own corner to that of the sheet.
+    t0 += vec2<f32>(leaf_move * 16u);
+    t1 += vec2<f32>(leaf_move * 16u);
     let d = p1 - p0;
     let slope = select((t1 - t0) / d, vec2<f32>(0.0), d == vec2<f32>(0.0));
     let half_texel = select(0.0, 8.0, (how & PANE_LINEAR) != 0u);
@@ -810,6 +899,11 @@ fn pane_vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
     out.look = vec4<u32>(t.look.xyz, bitcast<u32>(leaf_unit));
     out.line = vec4<f32>(start, slope * 16.0);
     out.tie = vec4<i32>(tied, vec2<i32>(way) * 16);
+    // For one made smaller, the end of what it shows, and its first texel.
+    if (how & PANE_SHRINK) != 0u {
+        let native = ceil(min(p0, p1) / 16.0);
+        out.tie = vec4<i32>(vec2<i32>(ceil(max(t0, t1) / 16.0 - 0.001)), vec2<i32>(floor((native * k * out.line.zw + out.line.xy) / k)) >> vec2<u32>(4u));
+    }
     out.edge = vec4<i32>(vec4<u32>(leaf_from + leaf_move, leaf_to + leaf_move));
     return out;
 }
@@ -830,11 +924,38 @@ fn pane_texel(f: Pane, at: vec2<i32>) -> vec4<f32> {
     if kind == 1u {
         word = u32(t.x / bitcast<f32>(f.look.w));
         if cw(3u) == 0x31u { word = expand24(word); }
+    } else if kind == 5u {
+        word = expand24(pack4x8unorm(t));
     } else {
         let a = u32(t.w * 255.0 + 0.5);
         word = clut_lookup(select(select(a >> 4u, a & 15u, kind == 3u), a, kind == 2u));
     }
     return vec4<f32>(unpack(word));
+}
+
+// A picture made smaller (`shrink_axis`, and `filtered` for what follows).
+fn pane_shrunk(f: Pane, at: vec2<i32>, native: vec2<i32>, k: i32) -> vec4<f32> {
+    let first = vec2<i32>(floor((vec2<f32>(native * k) * f.line.zw + f.line.xy) / f32(k)));
+    let texel = first >> vec2<u32>(4u);
+    let part = first & vec2<i32>(15);
+    let reach = shrink_reach(k);
+    let low = max((f.tie.zw - texel) * k + reach.x, vec2<i32>(0));
+    let room = max((f.tie.xy - 1 - texel) * k - 1, vec2<i32>(0)) - reach.y;
+    let sub = clamp(vec2<i32>(floor(vec2<f32>(at - native * k) * f.line.zw / 16.0 + 0.5)), low, max(room, low));
+    var sum = vec4<f32>(0.0);
+    for (var n = 0; n < 4; n++) {
+        var x = vec2<i32>((n & 1) * k, select(16 - part.x, part.x, (n & 1) != 0));
+        var y = vec2<i32>((n >> 1u) * k, select(16 - part.y, part.y, n > 1));
+        if k >= 4 {
+            x = shrink_tap(n, part.x, k);
+            y = shrink_tap((2 * n + 1) % 5, part.y, k);
+        }
+        let to = texel * k + sub + vec2<i32>(x.x, y.x);
+        let whole = vec2<i32>(divf32(to.x, k), divf32(to.y, k));
+        sum += f32(x.y * y.y) * pane_texel(f, clamp(whole, f.edge.xy, f.edge.zw) * k + to - whole * k);
+    }
+    let all = select(vec2<f32>(1.0), vec2<f32>(0.5), vec2<bool>(k >= 4) & (part == vec2<i32>(0)));
+    return floor(sum * all.x * all.y / 256.0 + 0.002);
 }
 
 fn pane_color(f: Pane) -> vec4<i32> {
@@ -854,12 +975,14 @@ fn pane_color(f: Pane) -> vec4<i32> {
     let high = f.edge.zw;
     let one = vec2<u32>(4u);
     let a = select(clamp(free >> one, low * k, high * k + k - 1), clamp(fixed >> one, low, high) * k + plane, tied);
+    let b = select(clamp((free >> one) + 1, low * k, high * k + k - 1), clamp((fixed >> one) + 1, low, high) * k + plane, tied);
     let part = select(free, fixed, tied) & vec2<i32>(15);
     var c: vec4<f32>;
-    if (how & PANE_LINEAR) == 0u || all(part == vec2<i32>(0)) {
+    if (how & PANE_SHRINK) != 0u {
+        c = pane_shrunk(f, at, native, k);
+    } else if (how & PANE_LINEAR) == 0u || all(part == vec2<i32>(0)) {
         c = pane_texel(f, a);
     } else {
-        let b = select(clamp((free >> one) + 1, low * k, high * k + k - 1), clamp((fixed >> one) + 1, low, high) * k + plane, tied);
         let w = vec2<f32>(part) * (1.0 / 16.0);
         let top = mix(pane_texel(f, a), pane_texel(f, vec2<i32>(b.x, a.y)), w.x);
         let bottom = mix(pane_texel(f, vec2<i32>(a.x, b.y)), pane_texel(f, b), w.x);

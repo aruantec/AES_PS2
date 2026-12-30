@@ -747,6 +747,19 @@ impl Ee {
         self.r.jump(target);
     }
 
+    /// The registers right after the SYSCALL at `pc`, outside of a delay
+    /// slot: at the handler. Its cycle is not counted here.
+    pub fn enter_syscall(&mut self, pc: u32) {
+        self.raise(Exc::Sys, pc, false);
+    }
+
+    /// COP0 after such a call and the return from it.
+    pub fn note_syscall(&mut self, pc: u32) {
+        let c = &mut self.r.cop0;
+        c[reg::EPC] = pc;
+        c[reg::CAUSE] = c[reg::CAUSE] & !(cause::EXCCODE | cause::CE | cause::BD) | cause::SYS << 2;
+    }
+
     /// Executes an already fetched and decoded instruction located at
     /// `pc` (the entry point a block cache uses; interrupts and the HLE
     /// hook are [`Ee::step`]'s job). Returns its cycles.

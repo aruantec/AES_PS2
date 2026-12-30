@@ -271,6 +271,8 @@ struct Shared {
     quit: AtomicBool,
     parked: AtomicBool,
     queued: Apart<AtomicUsize>,
+    /// Timestamp of the first packet not yet delivered. `u64::MAX` means empty.
+    next_kick: Apart<AtomicU64>,
     slot: Mutex<Option<Box<Job>>>,
     kicks: Apart<Mutex<Kicks>>,
     batches: Mutex<Writes>,
@@ -286,6 +288,8 @@ struct Shared {
     /// The worker went on: how the program before ended.
     ended: Mutex<Option<Ended>>,
     went_on: Apart<AtomicBool>,
+    /// A worker completion or handoff is ready for the machine to receive.
+    notified: Apart<AtomicBool>,
     /// The machine wants the unit back from the end of the program before.
     cancel: Apart<AtomicBool>,
     /// The program goes no further than this clock.
@@ -357,6 +361,7 @@ impl Ahead {
             quit: AtomicBool::new(false),
             parked: AtomicBool::new(false),
             queued: Apart(AtomicUsize::new(0)),
+            next_kick: Apart(AtomicU64::new(u64::MAX)),
             slot: Mutex::new(None),
             kicks: Apart(Mutex::new(Kicks::default())),
             batches: Mutex::new(Writes::default()),
@@ -367,6 +372,7 @@ impl Ahead {
             has_next: Apart(AtomicBool::new(false)),
             ended: Mutex::new(None),
             went_on: Apart(AtomicBool::new(false)),
+            notified: Apart(AtomicBool::new(false)),
             cancel: Apart(AtomicBool::new(false)),
             fence: Apart(AtomicU64::new(u64::MAX)),
             recall: AtomicU64::new(u64::MAX),
@@ -579,7 +585,7 @@ impl Ahead {
             // its end: at or past `at` there is nothing to look for, unless
             // that is the progress of the next one.
             while self.done.is_none() && self.ended.is_none() && self.seen < at {
-                self.seen = self.shared.progress.load(Acquire);
+                self.seen = self.seen.max(self.shared.progress.load(Acquire));
                 self.poll();
                 if self.done.is_none() && self.ended.is_none() && self.seen < at {
                     std::hint::spin_loop();
@@ -624,7 +630,7 @@ impl Ahead {
         self.answer();
         while self.done.is_none() && self.ended.is_none() && self.seen < at {
             let previous = self.seen;
-            self.seen = self.shared.progress.load(Acquire);
+            self.seen = self.seen.max(self.shared.progress.load(Acquire));
             self.poll();
             if self.seen >= at || self.done.is_some() || self.ended.is_some() { break; }
             // Progress is published after the kicks for that interval.
@@ -647,9 +653,10 @@ impl Ahead {
         }.filter(|&(start, _)| start < at).map(|e| e.1);
         // Packets from the end on are the next program's, on another clock.
         let s = &self.shared;
-        let kick = if s.queued.load(Acquire) == 0 { None } else {
-            crate::machine::gif::first_stop(&s.kicks.lock().unwrap().marks, end.unwrap_or(at).min(at), all)
-        };
+        let limit = end.unwrap_or(at).min(at);
+        let kick = if s.next_kick.load(Acquire) < limit {
+            crate::machine::gif::first_stop(&s.kicks.lock().unwrap().marks, limit, all)
+        } else { None };
         kick.map(|k| k + 1).or(end).map(|c| c + self.shift)
     }
 
@@ -682,7 +689,7 @@ impl Ahead {
             k.qw.truncate(end);
             k.marks.truncate(keep);
         }
-        s.queued.store(k.marks.len(), Release);
+        publish_next_kick(s, &k);
     }
 
     /// Looks how far the worker is. With `ended` set `done` is the next
@@ -690,6 +697,8 @@ impl Ahead {
     #[inline(always)]
     fn poll(&mut self) {
         let s = &self.shared;
+        // A plain look first: writing would take the line from the worker each time.
+        if !s.notified.load(Acquire) || !s.notified.swap(false, AcqRel) { return; }
         let done = self.done.is_none() && s.state.load(Acquire) == DONE;
         // Keep locks and slot transfers out of the progress polling loops.
         let advanced = s.went_on.load(Acquire);
@@ -774,7 +783,7 @@ impl Ahead {
             k.qw.truncate(end);
             k.marks.truncate(keep);
         }
-        s.queued.store(k.marks.len(), Release);
+        publish_next_kick(s, &k);
         let Job { vu, start, touch, stop, .. } = &mut *job;
         vu.rollback_from(start);
         vu.halt_at(e.tpc);
@@ -879,7 +888,9 @@ impl Ahead {
         // Packets still to deliver.
         let shift = std::mem::take(&mut self.shift);
         if shift != 0 && s.queued.load(Acquire) != 0 {
-            for m in &mut s.kicks.lock().unwrap().marks { m.0 += shift; }
+            let mut kicks = s.kicks.lock().unwrap();
+            for m in &mut kicks.marks { m.0 += shift; }
+            publish_next_kick(s, &kicks);
         }
         s.state.store(EMPTY, Release);
     }
@@ -909,7 +920,7 @@ impl Ahead {
 
     fn deliver(&mut self, now: u64, gif: &mut GifUnit) {
         let s = &self.shared;
-        if s.queued.load(Acquire) == 0 { return; }
+        if s.queued.load(Acquire) == 0 || s.next_kick.load(Acquire) >= now { return; }
         let mut k = s.kicks.lock().unwrap();
         let n = k.marks.partition_point(|m| m.0 < now);
         if n == 0 { return; }
@@ -931,7 +942,7 @@ impl Ahead {
             k.qw.drain(..head);
             for m in &mut k.marks { m.1 -= head; }
         }
-        s.queued.store(k.marks.len(), Release);
+        publish_next_kick(s, &k);
     }
 }
 
@@ -1103,7 +1114,7 @@ impl Run {
             k.qw.truncate(end);
             k.marks.truncate(keep);
         }
-        s.queued.store(k.marks.len(), Release);
+        publish_next_kick(s, &k);
         self.next = 0;
         self.mute = stamp;
         start
@@ -1188,6 +1199,7 @@ fn run(s: &Shared) {
                 if at != u64::MAX { continue; }
                 *s.ended.lock().unwrap() = Some(Ended::new(&job.vu, stop));
                 s.went_on.store(true, Release);
+                s.notified.store(true, Release);
                 next = None;
                 if then.invalidate { jit.invalidate_links(); }
                 let touch = job.vu.touch.take().expect("VU1 access clocks");
@@ -1208,6 +1220,7 @@ fn run(s: &Shared) {
         job.touch = job.vu.touch.take();
         *s.slot.lock().unwrap() = Some(job);
         s.state.store(DONE, Release);
+        s.notified.store(true, Release);
     }
 }
 
@@ -1226,7 +1239,13 @@ fn publish(s: &Shared, gif: &mut GifUnit, mute: u64) {
         k.qw.extend_from_slice(&gif.p1.as_slice()[from..]);
         gif.p1.clear();
     }
-    s.queued.store(k.marks.len(), Release);
+    publish_next_kick(s, &k);
+}
+
+#[inline]
+fn publish_next_kick(s: &Shared, kicks: &Kicks) {
+    s.next_kick.store(kicks.marks.first().map_or(u64::MAX, |m| m.0), Release);
+    s.queued.store(kicks.marks.len(), Release);
 }
 
 #[cfg(test)]

@@ -1218,6 +1218,36 @@ fn loadfile_rpc_loads_and_starts_a_module_from_iop_memory() {
     assert_eq!(r.log(id), vec![0xBEEF], "its start routine ran on the IOP");
 }
 
+/// Games reach the memory functions of the IOP kernel through the heap server
+/// too, beside its own three. One got no buffer for its sound data and tried
+/// for ever.
+#[test]
+fn the_heap_server_answers_the_kernel_memory_functions() {
+    let mut r = Rig::new();
+    ee_init(&mut r);
+    r.send(CMD_BUF, &[0x24, 0, crate::iop_hle::SIF_CMD_RPC_BIND, 0, 1, 0, 0, 0xAB00, 0x8000_0003]);
+    r.run(RPC_LATENCY + 200);
+    let p = r.blocks().last().unwrap().2.clone();
+    let (sd, buf) = (p[9], p[10]);
+    let call = |r: &mut Rig, function: u32, args: [u32; 3]| {
+        r.out.clear();
+        r.send(buf, &[args[0], args[1], args[2], 0]);
+        r.send(CMD_BUF, &[0x38, 0, crate::iop_hle::SIF_CMD_RPC_CALL, 0, 2, 0, 0, 0xAB00, function, 16, 0x30_0000, 4, 0, sd]);
+        r.run(RPC_LATENCY + 20_000);
+        r.ee_words(0x30_0000).expect("reply data")[0]
+    };
+    let before = call(&mut r, 8, [0; 3]);
+    let at = call(&mut r, 4, [0x5_8000, 0, 0]);
+    assert!(at != 0 && at & 0xFF == 0, "a block of the size asked for: {at:#x}");
+    assert_eq!(call(&mut r, 8, [0; 3]), before - 0x5_8000);
+    assert!(call(&mut r, 7, [0; 3]) <= before - 0x5_8000);
+    assert_eq!(call(&mut r, 9, [at + 0x1234, 0, 0]), at);
+    assert_eq!(call(&mut r, 10, [at, 0, 0]), 0x5_8000);
+    assert_eq!(call(&mut r, 5, [at, 0, 0]), 0);
+    assert_eq!(call(&mut r, 8, [0; 3]), before);
+    assert_eq!(call(&mut r, 6, [0; 3]), 0x20_0000);
+}
+
 // ---- devices --------------------------------------------------------------------
 
 #[test]

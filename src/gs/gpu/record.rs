@@ -19,6 +19,7 @@
 //! CLUT snapshot slot, so the primitives before and after a load in one
 //! batch each see their own palette.
 
+use super::columns::{Area, Blocks, Columns};
 use std::borrow::Borrow;
 
 use crate::gs::gif::{DESC_FOG, DESC_NOP, DESC_RGBA, DESC_STQ, DESC_UV, DESC_XYZ2, DESC_XYZF2};
@@ -82,6 +83,11 @@ const F_END_U: u32 = 32;
 const F_SMOOTH_3D: u32 = 64;
 const F_SAMPLE_ONLY: u32 = 128;
 const F_PROJECTED_MAG: u32 = 256;
+/// A drawn picture made smaller on both axes: every sample plane runs the
+/// native filter, over native texels.
+pub const F_SHRINK: u32 = 512;
+/// Beside the place of a texture: a picture drawn in 16 bits with dithering.
+pub(super) const F_DITHERED: u32 = 1 << 30;
 
 /// Resolutions a draw op covers (parameter word 2).
 const PASS_NATIVE: u32 = 0;
@@ -156,6 +162,8 @@ fn word_parts(psm: u32) -> u32 {
 
 /// Copies of native memory beside the real one (see [`Names`]).
 pub const NAMES: usize = 15;
+/// Stands for the sample planes in `Names::blocks`.
+const PLANES: usize = NAMES + 1;
 
 /// Where the current batch finds each page. An upload into pages the batch
 /// has read would end it. Instead it goes to a copy of those pages, where the
@@ -166,6 +174,10 @@ struct Names {
     /// By copy: pages in use, and pages primitives read.
     used: [Pages; NAMES + 1],
     read: [Pages; NAMES + 1],
+    /// The same by blocks, and in which copies there are any. The last one
+    /// is what they read in the sample planes.
+    blocks: Vec<Blocks>,
+    noted: u32,
     /// Pages with an upload to come.
     late: Pages,
     /// The uploads into real memory, for after the batch.
@@ -176,7 +188,7 @@ struct Names {
 
 impl Default for Names {
     fn default() -> Self {
-        Names { at: [0; 512], used: [Pages::default(); NAMES + 1], read: [Pages::default(); NAMES + 1], late: Pages::default(), after: Vec::new(), tex: None }
+        Names { at: [0; 512], used: [Pages::default(); NAMES + 1], read: [Pages::default(); NAMES + 1], blocks: vec![Blocks::default(); PLANES + 1], noted: 0, late: Pages::default(), after: Vec::new(), tex: None }
     }
 }
 
@@ -188,7 +200,18 @@ impl Names {
             self.read = [Pages::default(); NAMES + 1];
             self.late = Pages::default();
         }
+        for (n, b) in self.blocks.iter_mut().enumerate() {
+            if self.noted >> n & 1 != 0 { b.clear(); }
+        }
+        self.noted = 0;
         self.tex = None;
+    }
+    /// A primitive reads the texture of `c`, which lies in `pages`, there.
+    fn note(&mut self, n: u32, c: &DrawCtx, part: Option<&Area>, pages: &Pages) {
+        self.noted |= 1 << n;
+        let b = &mut self.blocks[n as usize];
+        if part.is_some_and(|a| b.add(a)) { return; }
+        if !Recorder::tex_areas(c).all(|a| b.add(&a)) { b.add_pages(pages); }
     }
     /// The one copy all of `p` is in.
     fn one(&self, p: &Pages) -> Option<u32> {
@@ -228,6 +251,16 @@ impl Pages {
             self.w[i+16] = mask;
         }
         self
+    }
+
+    /// A bit for each page, whatever part of its words is in the set.
+    pub(super) fn physical_pages(&self) -> [u64; 8] {
+        std::array::from_fn(|i| self.w[i] | self.w[8 + i] | self.w[16 + i])
+    }
+
+    /// All of these pages.
+    pub(super) fn of(pages: &[u64; 8]) -> Pages {
+        Pages { w: std::array::from_fn(|i| pages[i & 7]), any: *pages != [0; 8] }
     }
 
     /// Every page (conservative: wrapping rectangles).
@@ -371,8 +404,15 @@ struct ClutLoad {
 
 enum PreOp {
     Clut { load: ClutLoad, src: u32, dst: u32, from: u32 },
+    /// A palette the recorder knows all sources of: `Recorder::known`.
+    Known(u32),
     Other(Op),
 }
+
+/// Where 16 entries of a palette come from: the buffer of palettes, or the
+/// lower or the upper halves of 16 colours in the stream (`clut`).
+const LOWER: u32 = 1 << 30;
+const UPPER: u32 = 2 << 30;
 
 // Only whole, consecutively addressed, non-wrapping pages replace every
 // bit of the old scaled image. Never infer this from a bounding box alone.
@@ -581,6 +621,8 @@ pub struct Recorder {
     last_ctx: Option<DrawCtx>,
     last_ctx_index: u32,
     last_tex_pages: Pages,
+    /// The part of its texture the current primitive reads, if that is less.
+    part: Option<Area>,
     last_load: Option<(ClutLoad, Pages)>,
     xfer: Option<XferRec>,
     run: Option<Box<Run>>,
@@ -595,6 +637,9 @@ pub struct Recorder {
     pre_reads: Pages,
     pre_writes: Pages,
     after_writes: Pages,
+    /// Pages they read or write in native memory only.
+    pre_native: Pages,
+    after_native: Pages,
     pub(super) batch: Vec<(u32, [i32; 4])>,
     pub(super) series: Vec<Series>,
     key: Option<FrameKey>,
@@ -611,12 +656,22 @@ pub struct Recorder {
     hi: Pages,
     /// Pages whose native memory is behind sample plane 0.
     pub(super) drawn: Pages,
+    /// Pages last drawn on in 16 bits with dithering.
+    dithered: Pages,
+    /// Where uploads wrote to these pages since.
+    pub(super) columns: Columns,
+    /// The palette in use, by 16 colours, where they are known.
+    held: [Option<[u32; 16]>; 16],
+    /// Where each 16 entries of the palette come from, and for palettes of
+    /// which all of that is known the slot they go to and those sources.
+    sources: [u32; 32],
+    known: Vec<[u32; 33]>,
     // Uploaded textures live in native GPU memory until the GS actually
     // addresses their samples. Never demote a render target or a copy.
     targets: Pages,
     consumers: Pages,
     deferred: Pages,
-    defer_uploads: bool,
+    pub(super) defer_uploads: bool,
     names: Names,
     /// Field positions of the pictures copied into display buffers.
     pub(super) phases: super::phase::Phases,
@@ -782,6 +837,7 @@ impl Recorder {
             last_ctx: None,
             last_ctx_index: 0,
             last_tex_pages: Pages::default(),
+            part: None,
             last_load: None,
             xfer: None,
             run: None,
@@ -792,6 +848,8 @@ impl Recorder {
             pre_reads: Pages::default(),
             pre_writes: Pages::default(),
             after_writes: Pages::default(),
+            pre_native: Pages::default(),
+            after_native: Pages::default(),
             canvas: Default::default(),
             alphas: super::alphas::Alphas::new(),
             batch: Vec::new(),
@@ -803,6 +861,11 @@ impl Recorder {
             bz: Pages::default(),
             hi: Pages::default(),
             drawn: Pages::default(),
+            dithered: Pages::default(),
+            columns: Columns::default(),
+            held: Default::default(),
+            sources: std::array::from_fn(|i| 16 * i as u32),
+            known: Vec::new(),
             targets: Pages::default(),
             consumers: Pages::default(),
             deferred: Pages::default(),
@@ -822,6 +885,7 @@ impl Recorder {
     /// progress is taken from `gs` so a loaded state can continue it.
     pub fn reset_from(&mut self, gs: &Gs) {
         self.last_load = None;
+        self.held = Default::default();
         self.xfer = None;
         self.forget_hi();
         self.alphas.reset(gs);
@@ -860,8 +924,17 @@ impl Recorder {
         self.deferred = Pages::default();
         self.hi = Pages::default();
         self.drawn = Pages::default();
+        self.dithered = Pages::default();
+        self.columns.forget(&[!0; 8]);
         self.steady = Steady::default();
+        self.alphas.forget(&Pages::full());
         self.canvas.reset();
+    }
+
+    /// Native memory has everything that was drawn.
+    pub(super) fn reduced(&mut self) {
+        self.alphas.forget(&self.drawn);
+        self.drawn = Pages::default();
     }
 
     /// Start a submit at scale `k`.
@@ -875,6 +948,8 @@ impl Recorder {
         self.canvas.begin();
         self.alphas.begin();
         self.clut_slot = 0;
+        self.sources = std::array::from_fn(|i| 16 * i as u32);
+        self.known.clear();
         self.k = k;
         self.last_ctx = None;
         self.steady = Steady::default();
@@ -963,7 +1038,7 @@ impl Recorder {
         let protected = self.consumers.physical();
         let mut expansions = Vec::new();
         for (index, op) in self.ops.iter_mut().enumerate() {
-            if op.kernel != Kernel::Upload || op.p[11] != 0 { continue; }
+            if op.kernel != Kernel::Upload || op.p[11] != 0 || op.p[12] != 0 { continue; }
             let p = &mut op.p;
             let mut footprint = Pages::default();
             rect_pages(&mut footprint, p[4], p[5], p[6], p[8], p[9],
@@ -991,7 +1066,142 @@ impl Recorder {
         protected
     }
 
-    pub(super) fn deferred_pages(&self) -> bool { self.deferred.any }
+    /// Uploads one after another that fill different blocks become one
+    /// dispatch: a word for each of its workgroups (which upload, which 64
+    /// pixels of it) and the parameters of each upload. `kk`: sample planes.
+    /// Copies of pages between them go first, also in one, as long as they
+    /// neither read nor replace what is uploaded.
+    pub(super) fn join_uploads(&mut self, kk: u32) {
+        let mut filled: Vec<Blocks> = Vec::new();
+        // Of the copies: the table, and the pages read and written in each.
+        let mut forks: Vec<u32> = Vec::new();
+        let mut used = [[[0u64; 8]; NAMES + 1]; 2];
+        let mut run: Vec<Op> = Vec::new();
+        let mut later: Vec<Op> = Vec::new();
+        let ops = std::mem::take(&mut self.ops);
+        let mut out = Vec::with_capacity(ops.len());
+        // The tables of the copies, which move.
+        let mut tables: std::collections::VecDeque<Vec<u32>> = ops.iter().filter(|o| o.kernel == Kernel::Fork)
+            .map(|o| self.stream[o.p[0] as usize..][..o.p[1] as usize].to_vec()).collect();
+        let stream = &mut self.stream;
+        let mut close = |forks: &mut Vec<u32>, run: &mut Vec<Op>, later: &mut Vec<Op>, filled: &mut Vec<Blocks>, out: &mut Vec<Op>| {
+            if !forks.is_empty() {
+                let mut p = [0; 16];
+                (p[0], p[1]) = (stream.len() as u32, forks.len() as u32);
+                stream.append(forks);
+                out.push(Op { kernel: Kernel::Fork, p, groups: p[1] * 32 });
+            }
+            if run.len() < 2 {
+                out.append(run);
+            } else {
+                let mut p = [0; 16];
+                p[0] = stream.len() as u32;
+                for (i, o) in run.iter().enumerate() { stream.extend((0..o.groups).map(|g| (i as u32) << 16 | g)); }
+                p[1] = stream.len() as u32;
+                p[13] = 1;
+                for o in run.iter() {
+                    stream.extend_from_slice(&o.p[..15]);
+                    stream.push(if o.p[11] == 0 && o.p[12] == 0 { kk } else { 0 });
+                }
+                out.push(Op { kernel: Kernel::Upload, p, groups: run.iter().map(|o| o.groups).sum() });
+                run.clear();
+            }
+            out.append(later);
+            filled.clear();
+        };
+        for op in ops {
+            if op.kernel == Kernel::Fork {
+                let table = tables.pop_front().unwrap_or_default();
+                let place = |e: u32| ((e & 511) as usize, (e >> 9 & 31) as usize, (e >> 14) as usize);
+                let has = |set: &[u64; 8], p: usize| set[p >> 6] >> (p & 63) & 1 != 0;
+                if table.iter().any(|&e| {
+                    let (p, from, to) = place(e);
+                    [from, to].iter().any(|&n| filled.get(n).is_some_and(|f| f.page(p))) || has(&used[1][from], p) || has(&used[1][to], p) || has(&used[0][to], p)
+                }) {
+                    close(&mut forks, &mut run, &mut later, &mut filled, &mut out);
+                    used = Default::default();
+                }
+                for &e in &table {
+                    let (p, from, to) = place(e);
+                    used[0][from][p >> 6] |= 1 << (p & 63);
+                    used[1][to][p >> 6] |= 1 << (p & 63);
+                }
+                forks.extend(table);
+                continue;
+            }
+            // Its planes come from native words an upload before filled:
+            // those that join do not touch them.
+            if op.kernel == Kernel::Expand && !run.is_empty() { later.push(op); continue; }
+            let p = &op.p;
+            let last = p[2] + p[3] - 1;
+            let at = (op.kernel == Kernel::Upload && p[10] == 0 && op.groups <= 8192).then(|| Area {
+                bp: p[4], bw: p[5], psm: p[6],
+                from: [p[8], p[9] + p[2] / p[7]], to: [p[8] + p[7] - 1, p[9] + last / p[7]],
+            });
+            let Some(at) = at else {
+                close(&mut forks, &mut run, &mut later, &mut filled, &mut out);
+                used = Default::default();
+                out.push(op);
+                continue;
+            };
+            let n = p[11] as usize;
+            if filled.len() > n && filled[n].hits(&at) || run.iter().map(|o| o.groups).sum::<u32>() + op.groups > 32768 {
+                close(&mut forks, &mut run, &mut later, &mut filled, &mut out);
+                used = Default::default();
+            }
+            if filled.len() <= n { filled.resize(n + 1, Blocks::default()); }
+            if !filled[n].add(&at) {
+                close(&mut forks, &mut run, &mut later, &mut filled, &mut out);
+                used = Default::default();
+                out.push(op);
+                continue;
+            }
+            run.push(op);
+        }
+        close(&mut forks, &mut run, &mut later, &mut filled, &mut out);
+        self.ops = out;
+    }
+
+    pub(super) fn deferred_pages(&self) -> bool { self.deferred.any || self.columns.late(&[!0; 8]) != [0; 8] }
+
+    /// Fills the sample planes of `pages` with what only native memory has.
+    /// It stays the one to ask: a surface may still have what was there.
+    pub(super) fn show(&self, pages: &Pages) -> Vec<(Kernel, [u32; 16], u32)> {
+        let kk = self.k * self.k;
+        super::columns::list(self.columns.late(&pages.physical_pages())).map(|page| {
+            let mut p = [0; 16];
+            (p[0], p[1], p[2], p[15]) = (page as u32 * 2048, 2048, 2, kk);
+            p[4..8].copy_from_slice(&self.columns.mask(page));
+            (Kernel::Expand, p, 32 * kk)
+        }).collect()
+    }
+
+    /// Fills the sample planes of `pages` with what only native memory has,
+    /// for good.
+    pub(super) fn fill(&mut self, pages: &[u64; 8]) -> Option<Op> {
+        let base = self.stream.len();
+        self.columns.take(pages, &mut self.stream);
+        let n = (self.stream.len() - base) as u32;
+        let kk = self.k * self.k;
+        let mut p = [0; 16];
+        (p[0], p[1], p[2], p[15]) = (base as u32, n, 1, kk);
+        (n != 0).then_some(Op { kernel: Kernel::Expand, p, groups: n * kk })
+    }
+
+    /// Somebody looks at the sample planes of `pages`, or changes some of what
+    /// is there: they get what only native memory has.
+    fn catch(&mut self, pages: &Pages) {
+        let due = self.columns.late(&pages.physical_pages());
+        if due == [0; 8] { return; }
+        let all = Pages::of(&due);
+        // The batch still needs what is there, or the upload comes after it.
+        if self.writes_hit(&all) || all.hits(&self.names.late) || self.columns.meet(&due, &self.names.blocks[PLANES]) {
+            self.flush_batch();
+        }
+        let Some(op) = self.fill(&due) else { return };
+        self.pre_writes.add(&all);
+        self.pre.push(PreOp::Other(op));
+    }
 
     pub(super) fn promote(&mut self, pages: Pages) -> Vec<(Kernel, [u32; 16], u32)> {
         if !self.deferred.hits(&pages) { return Vec::new(); }
@@ -1048,9 +1258,8 @@ impl Recorder {
         w[14] = cl.minv;
         w[15] = cl.maxv;
         w[16] = t1.lcm as u32;
-        w[17] = t1.mxl;
         w[18] = t1.mmag as u32;
-        w[19] = t1.mmin;
+        (w[17], w[19]) = if Self::magnifies(c) { (0, w[18]) } else { (t1.mxl, t1.mmin) };
         w[20] = t1.l;
         w[21] = t1.k as u32;
         for (l, m) in c.mip.iter().enumerate() {
@@ -1108,15 +1317,27 @@ impl Recorder {
         if !c.attr.tme {
             return pg;
         }
+        for a in Self::tex_areas(c) { rect_pages(&mut pg, a.bp, a.bw, a.psm, 0, 0, a.to[0], a.to[1]); }
+        pg
+    }
+
+    /// Whether its level of detail is a fixed one, not beyond the first: the
+    /// texture itself is read, with the filter for magnifying.
+    fn magnifies(c: &DrawCtx) -> bool {
+        (c.tex1.lcm || c.attr.fst) && c.tex1.k <= 0
+    }
+
+    /// Levels of detail that may be read.
+    fn levels(c: &DrawCtx) -> usize {
+        if (2..=5).contains(&c.tex1.mmin) && !Self::magnifies(c) { c.tex1.mxl.min(6) as usize + 1 } else { 1 }
+    }
+
+    /// What a texture may be read from: one rectangle for each level.
+    fn tex_areas(c: &DrawCtx) -> impl Iterator<Item = Area> + '_ {
         let t = &c.tex0;
-        let t1 = &c.tex1;
-        let levels = if t1.mmin >= 2 && t1.mmin <= 5 {
-            t1.mxl.min(6) as usize + 1
-        } else {
-            1
-        };
+        let levels = Self::levels(c);
         let (w0, h0) = (1u32 << tex_log2(t.tw), 1u32 << tex_log2(t.th));
-        for l in 0..levels {
+        (0..levels).map(move |l| {
             let (bp, bw) = c.mip[l];
             // Largest texel coordinate each wrap mode can produce.
             let cl = &c.clamp;
@@ -1127,9 +1348,28 @@ impl Recorder {
             };
             let w = span(cl.wms, (w0 >> l).max(1), cl.minu, cl.maxu).min(2048);
             let h = span(cl.wmt, (h0 >> l).max(1), cl.minv, cl.maxv).min(2048);
-            rect_pages(&mut pg, bp, bw, t.psm, 0, 0, w - 1, h - 1);
-        }
-        pg
+            Area { bp, bw, psm: t.psm, from: [0, 0], to: [w - 1, h - 1] }
+        })
+    }
+
+    /// Whether a filtered sprite makes a picture clearly smaller, on both
+    /// axes and into a buffer too narrow to be the one shown. Its filter is
+    /// there to take the mean of the pixels it skips; between samples of the
+    /// scaled picture it would only take that of a small part of one, and
+    /// the small picture would keep different ones in each sample plane.
+    fn shrinks(v: &[Vertex; 3], c: &DrawCtx) -> bool {
+        let t = &c.tex1;
+        if !c.attr.tme || c.frame.fbw > 5 || (t.mxl != 0 && !Self::magnifies(c)) || !matches!(c.tex0.psm, PSMCT32 | PSMCT24 | PSMCT16 | PSMCT16S)
+            || !c.attr.fst && (v[0].q != v[1].q || !v[0].q.is_normal())
+        { return false; }
+        let lod = crate::gs::tex::lod(t, if c.attr.fst { 1.0 } else { v[0].q.abs() });
+        if !(if lod <= 0 { t.mmag } else { matches!(t.mmin, 1 | 4 | 5) }) { return false; }
+        let corner = |v: &Vertex| if c.attr.fst { [v.u as f64, v.v as f64] } else {
+            [v.s as f64 * (16u64 << tex_log2(c.tex0.tw)) as f64 / v.q as f64, v.t as f64 * (16u64 << tex_log2(c.tex0.th)) as f64 / v.q as f64]
+        };
+        let (a, b) = (corner(&v[0]), corner(&v[1]));
+        let fits = |d: i32, t: f64| d != 0 && t / d as f64 >= 1.5 && t.abs() < 65536.0;
+        fits(v[1].x - v[0].x, b[0] - a[0]) && fits(v[1].y - v[0].y, b[1] - a[1])
     }
 
     /// Texture-to-pixel 1:1 detection for the upscaled sampling policy.
@@ -1307,7 +1547,7 @@ impl Recorder {
             Some(i) => i,
             None => self.ctx_index(dc),
         };
-        self.enter(kind, ctx, dc, &b);
+        self.enter(kind, ctx, dc, &b, (kind == PRIM_SPRITE).then_some(&v));
         let flags = Self::anchors(kind, verts, dc) | if self.steady.native { F_NATIVE_TEX } else { 0 };
         // A sprite is flat as long as its two Q agree (any sample then has
         // that Q); UV coordinates come with Q = 1.
@@ -1317,6 +1557,8 @@ impl Recorder {
             PRIM_SPRITE if v[0].q == v[1].q => uniform_lod(&dc.tex1, &[v[0]; 3]),
             _ => None,
         };
+        let shrinks = kind == PRIM_SPRITE && self.k > 1 && flags & F_NATIVE_TEX == 0 && Self::shrinks(&v, dc);
+        let flags = flags | if shrinks { F_SHRINK } else { 0 };
         let rules = lod.map_or(0, |lod| 8 | (lod as u32) << 16);
         self.put([kind, ctx, flags], v.each_ref(), 0, [rgba_word(verts[2]), rules], b, [v[1].rgba[3]; 2]);
         Some(ctx)
@@ -1339,7 +1581,7 @@ impl Recorder {
             Some(i) => i,
             None => self.ctx_index(dc),
         };
-        self.enter(kind, ctx, dc, &near);
+        self.enter(kind, ctx, dc, &near, None);
         let native = self.steady.native;
         let mut flags = Self::anchors(kind, v, dc) | if native { F_NATIVE_TEX } else { 0 };
         if self.k > 1 {
@@ -1434,17 +1676,17 @@ impl Recorder {
     /// Makes the pages under a primitive part of the batch, which ends before
     /// it where it must. Leaves the place of its texture in `steady`.
     #[inline(always)]
-    fn enter(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4]) {
+    fn enter(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4], sprite: Option<&[Vertex; 3]>) {
         #[cfg(test)]
         if self.wary { self.steady = Steady::default(); }
         let s = &self.steady;
         if s.ctx != ctx || (s.fans && kind == PRIM_TRIANGLE_FAN) || !s.has(b) {
-            self.enter_pages(kind, ctx, dc, b);
+            self.enter_pages(kind, ctx, dc, b, sprite);
         }
     }
 
     #[inline(never)]
-    fn enter_pages(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4]) {
+    fn enter_pages(&mut self, kind: u32, ctx: u32, dc: &DrawCtx, b: &[i32; 4], sprite: Option<&[Vertex; 3]>) {
         let [x0, y0, x1, y1] = b.map(|v| v as u32);
         let pages = |base: u32, psm: u32| {
             let mut out = Pages::default();
@@ -1453,8 +1695,10 @@ impl Recorder {
         };
         let fpages = pages(dc.frame.fbp, dc.frame.psm);
         // A test that always passes and writes nothing leaves the depth
-        // buffer out of it, whatever else lies at its address.
-        let deep = dc.test.zte && !(dc.test.ztst == 1 && dc.zbuf.zmsk);
+        // buffer out of it, whatever else lies at its address. So does one of
+        // the alpha that never passes, unless that is what writes depths.
+        let never = dc.test.ate && dc.test.atst == 0 && dc.test.afail != 2;
+        let deep = dc.test.zte && !(dc.test.ztst == 1 && (dc.zbuf.zmsk || never));
         let zkey = deep.then_some((dc.zbuf.zbp, dc.zbuf.psm));
         let zpages = zkey.map_or(Pages::default(), |(zbp, psm)| pages(zbp, psm));
         let key = FrameKey {
@@ -1462,6 +1706,17 @@ impl Recorder {
             fbw: dc.frame.fbw,
             psm: dc.frame.psm,
         };
+        // The size of a texture is a power of two. Often the picture in it
+        // ends before, and what comes then is where the sprite draws.
+        let all = self.last_tex_pages;
+        if let Some(v) = sprite && (all.hits(&fpages) || all.hits(&zpages) || self.writes_hit(&all)) {
+            self.part = self.reach(ctx, dc, v);
+            if let Some(a) = &self.part {
+                self.last_tex_pages = Pages::default();
+                rect_pages(&mut self.last_tex_pages, a.bp, a.bw, a.psm, a.from[0], a.from[1], a.to[0], a.to[1]);
+                self.names.tex = None;
+            }
+        }
         // A clamped framebuffer distortion mesh samples the image that
         // preceded the mesh. Resolve it once, then draw in tile order.
         // Leave copies, mipmaps, depth writes and wraparound alone.
@@ -1492,7 +1747,7 @@ impl Recorder {
         if !self.batch.is_empty() && clash(self) {
             self.flush_batch();
         }
-        let place = self.texture_place(dc.attr.tme, feedback.is_some());
+        let place = self.texture_place(dc, feedback.is_some());
         self.feedback = feedback;
         self.key = Some(key);
         if zkey.is_some() {
@@ -1503,12 +1758,21 @@ impl Recorder {
         self.bz.add(&zpages);
         // Decided before this primitive's own writes: it samples memory
         // as earlier batches left it (feedback flushes the batch).
-        let native = dc.attr.tme && !self.last_tex_pages.hits(&self.hi);
+        let native = dc.attr.tme && (place >> 31 != 0 || !self.last_tex_pages.hits(&self.hi));
+        // A copy in more bits gets the colors a dithered picture stands for.
+        // One in 16 bits keeps the pattern: those colors do not fit in.
+        let short = |psm: u32| matches!(psm, PSMCT16 | PSMCT16S);
+        let soft = dc.attr.tme && place == 0 && short(dc.tex0.psm) && !short(dc.frame.psm)
+            && self.k > 1 && self.last_tex_pages.hits(&self.dithered);
+        if !short(dc.frame.psm) { self.dithered.remove(&fpages); } else if dc.dthe { self.dithered.add(&fpages); }
+        self.dithered.remove(&zpages);
         self.hi.add(&fpages);
         self.hi.add(&zpages);
         if self.scaled_only && self.k > 1 {
             self.drawn.add(&fpages);
             self.drawn.add(&zpages);
+            self.columns.lost(&fpages);
+            self.columns.lost(&zpages);
         }
         // One more like it would join, unless it reads what this one wrote.
         let joins = feedback.is_none() && !clash(self);
@@ -1518,7 +1782,22 @@ impl Recorder {
             s.cells = [0; 64];
         }
         s.put(b);
-        (s.ctx, s.fans, s.place, s.native) = (if joins { ctx } else { u32::MAX }, distorted.is_some(), place, native);
+        (s.ctx, s.fans, s.place, s.native) = (if joins { ctx } else { u32::MAX }, distorted.is_some(), place | if soft { F_DITHERED } else { 0 }, native);
+        // The next one may read another part.
+        if self.part.take().is_some() {
+            self.last_tex_pages = all;
+            self.names.tex = None;
+            self.steady.ctx = u32::MAX;
+        }
+    }
+
+    /// The texels a sprite reads, if they are a plain part of its texture.
+    fn reach(&self, ctx: u32, dc: &DrawCtx, v: &[Vertex; 3]) -> Option<Area> {
+        if !dc.attr.tme || Self::levels(dc) != 1 { return None; }
+        let c = &self.ctxs[ctx as usize * CW..][..CW];
+        let [x0, y0, x1, y1] = super::canvas::texels(v[..2].iter().map(|v| [v.s.to_bits(), v.t.to_bits(), v.q.to_bits(), v.u, v.v]), c, self.k)?;
+        let (bp, bw) = dc.mip[0];
+        Some(Area { bp, bw, psm: dc.tex0.psm, from: [x0, y0], to: [x1, y1] })
     }
 
     fn clut(&mut self, t: &Tex0, tc: &Texclut) {
@@ -1540,31 +1819,46 @@ impl Recorder {
         };
         let mut pg = Pages::default();
         let count = if t8 { 256 } else { 16 };
-        if t.csm {
+        let at = if t.csm {
             let x0 = tc.cou * 16;
-            rect_pages(
-                &mut pg,
-                t.cbp,
-                tc.cbw,
-                cpsm,
-                x0,
-                tc.cov,
-                x0 + count - 1,
-                tc.cov,
-            );
+            Area { bp: t.cbp, bw: tc.cbw, psm: cpsm, from: [x0, tc.cov], to: [x0 + count - 1, tc.cov] }
         } else {
-            let (w, h) = if t8 { (16, 16) } else { (8, 2) };
-            rect_pages(&mut pg, t.cbp, 1, cpsm, 0, 0, w - 1, h - 1);
+            Area { bp: t.cbp, bw: 1, psm: cpsm, from: [0, 0], to: if t8 { [15, 15] } else { [7, 1] } }
+        };
+        rect_pages(&mut pg, at.bp, at.bw, at.psm, at.from[0], at.from[1], at.to[0], at.to[1]);
+        // Native memory has it, unless it was drawn.
+        let native = !pg.hits(&self.drawn) || self.columns.have(&at, &self.drawn.physical_pages());
+        // Mostly the colours themselves are known: no need to look at memory,
+        // so whatever is written there does not have to wait for it.
+        let start = self.stream.len();
+        if native && cpsm == PSMCT32 && !t.csm && self.scaled_only && self.k > 1 && self.alphas.palette(t8, t.cbp, &mut self.stream) {
+            // Sets of 16 it fills.
+            let sets = (0..if t8 { 16 } else { 1 }).map(|i| (t.csa as usize + i) & 15);
+            let same = sets.clone().enumerate().all(|(i, s)| self.held[s].as_ref().is_some_and(|h| h[..] == self.stream[start + 16 * i..][..16]));
+            if same { return self.stream.truncate(start); }
+            for (i, s) in sets.enumerate() {
+                let at = start + 16 * i;
+                self.held[s] = self.stream[at..][..16].try_into().ok();
+                (self.sources[s], self.sources[16 + s]) = (LOWER | at as u32, UPPER | at as u32);
+            }
+            self.clut_slot += 1;
+            self.alphas.load(t8, t.csa, Some(t.cbp));
+            self.pre.push(PreOp::Known(self.known.len() as u32));
+            let mut to = [self.clut_slot; 33];
+            to[1..].copy_from_slice(&self.sources);
+            self.known.push(to);
+            self.last_load = None;
+            return;
         }
-        if self.writes_hit(&pg) {
+        if self.writes_hit(&pg) || !native && pg.hits(&self.names.late) {
             self.flush_batch();
         }
+        if !native { self.catch(&pg); }
         let name = match self.names.one(&pg) {
             Some(n) => n,
             None => { self.flush_batch(); 0 }
         };
-        // Native memory has it, unless it was drawn.
-        let from = name << 8 | u32::from(!pg.hits(&self.drawn)) << 16;
+        let from = name << 8 | u32::from(native) << 16;
         if from & (1 << 16) == 0 { self.consumers.add(&pg); }
         // The same load again, its source unchanged since: same palette.
         if let Some((l, _)) = &self.last_load
@@ -1574,9 +1868,11 @@ impl Recorder {
         }
         let src = self.clut_slot;
         self.clut_slot += 1;
-        let known = cpsm == PSMCT32 && !t.csm && !pg.hits(&self.drawn);
+        self.held = Default::default();
+        self.sources = std::array::from_fn(|i| self.clut_slot * 512 + 16 * i as u32);
+        let known = cpsm == PSMCT32 && !t.csm && native;
         self.alphas.load(t8, t.csa, known.then_some(t.cbp));
-        self.pre_reads.add(&pg);
+        if native { self.pre_native.add(&pg); } else { self.pre_reads.add(&pg); }
         self.pre.push(PreOp::Clut {
             load,
             src,
@@ -1601,22 +1897,55 @@ impl Recorder {
         if n != 0 {
             let mut p = [0; 16];
             (p[0], p[1]) = (base, n);
-            self.pre_reads.add(pages);
+            self.pre_native.add(pages);
             self.pre.push(PreOp::Other(Op { kernel: Kernel::Fork, p, groups: n * 32 }));
         }
     }
 
+    /// Whether the texture lies in drawn pages, but only where uploads wrote
+    /// since, so that native memory has all of it.
+    fn came_anew(&self, c: &DrawCtx) -> bool {
+        if !self.scaled_only || self.k == 1 { return false; }
+        let mut behind = self.drawn.physical_pages();
+        for (b, h) in behind.iter_mut().zip(self.hi.physical_pages()) { *b |= h; }
+        // Of a sprite that reads less than it names, only that counts.
+        if let Some(a) = &self.part { return self.columns.have(a, &behind); }
+        let (t, cl) = (&c.tex0, &c.clamp);
+        let levels = Self::levels(c);
+        // All texels a wrap mode can reach.
+        let span = |mode: u32, size: u32, min: u32, max: u32| match mode {
+            2 => Some([min.min(max), max]),
+            3 => None,
+            _ => Some([0, size - 1]),
+        };
+        (0..levels).all(|l| {
+            let u = span(cl.wms, (1u32 << tex_log2(t.tw) >> l).max(1), cl.minu >> l, cl.maxu >> l);
+            let v = span(cl.wmt, (1u32 << tex_log2(t.th) >> l).max(1), cl.minv >> l, cl.maxv >> l);
+            let (Some(u), Some(v)) = (u, v) else { return false };
+            let (bp, bw) = c.mip[l];
+            self.columns.have(&Area { bp, bw, psm: t.psm, from: [u[0], v[0]], to: [u[1], v[1]] }, &behind)
+        })
+    }
+
     /// Where the texture of the current context lies: 0 for the sample
     /// planes, else bit 31 for native memory and the copy from bit 24 on.
-    fn texture_place(&mut self, textured: bool, feedback: bool) -> u32 {
-        if !textured { return 0; }
-        if feedback { self.consumers.add(&self.last_tex_pages); return 0; }
+    fn texture_place(&mut self, dc: &DrawCtx, feedback: bool) -> u32 {
+        if !dc.attr.tme { return 0; }
+        if feedback {
+            let pages = self.last_tex_pages;
+            self.consumers.add(&pages);
+            self.catch(&pages);
+            self.names.noted |= 1 << PLANES;
+            self.names.blocks[PLANES].add_pages(&pages);
+            return 0;
+        }
         if let Some(t) = self.names.tex { return t; }
         let pages = self.last_tex_pages;
-        let place = if pages.hits(&self.drawn) || pages.hits(&self.hi) {
+        let place = if (pages.hits(&self.drawn) || pages.hits(&self.hi)) && !self.came_anew(dc) {
             self.consumers.add(&pages);
             // Never both drawn and renamed, but for neighbours.
             if pages.hits(&self.names.late) { self.flush_batch(); }
+            self.catch(&pages);
             0
         } else {
             let one = match self.names.one(&pages) {
@@ -1630,20 +1959,28 @@ impl Recorder {
             self.names.read[one as usize].add(&pages);
             1 << 31 | one << 24
         };
+        self.names.note(if place == 0 { PLANES as u32 } else { place >> 24 & 31 }, dc, self.part.as_ref(), &pages);
         self.names.tex = Some(place);
         place
     }
 
-    /// An upload into the pages `w`.
-    fn upload(&mut self, op: Op, w: &Pages) {
-        let renamed = !self.batch.is_empty() && (w.hits(&self.breads) || w.hits(&self.names.late));
-        if !renamed || self.writes_hit(w) || w.hits(&self.drawn) || w.hits(&self.hi) || op.p[10] != 0 {
-            return self.pre_op(op, &Pages::default(), w);
+    /// An upload into the pages `w`, of them the blocks `at`.
+    fn upload(&mut self, op: Op, w: &Pages, at: &Area) {
+        // Native memory only: what is read in the sample planes stays.
+        let only = op.p[12] != 0;
+        let late = w.hits(&self.names.late);
+        let renamed = !self.batch.is_empty() && (w.hits(&self.breads) || late);
+        if !renamed || self.writes_hit(w) || !only && w.hits(&self.hi) || op.p[10] != 0 {
+            return self.pre_op(op, &Pages::default(), w, false);
         }
-        // In place, when nothing has read the copy since.
-        let to = self.names.one(w).filter(|&n| n != 0 && !self.names.read[n as usize].hits(w))
+        // Beside every texture the batch reads there.
+        if !late && !self.names.blocks[0].hits(at) && (only || !self.names.blocks[PLANES].hits(at)) {
+            return self.pre_op(op, &Pages::default(), w, true);
+        }
+        // In place, when nothing has read these blocks of the copy since.
+        let to = self.names.one(w).filter(|&n| n != 0 && !(self.names.read[n as usize].hits(w) && self.names.blocks[n as usize].hits(at)))
             .or_else(|| (1..=NAMES).find(|&n| !self.names.used[n].hits(w)).map(|n| n as u32));
-        let Some(to) = to else { return self.pre_op(op, &Pages::default(), w) };
+        let Some(to) = to else { return self.pre_op(op, &Pages::default(), w, false) };
         self.fork(w, to, true);
         if let Some((_, lp)) = &self.last_load && w.hits(lp) { self.last_load = None; }
         let mut own = op;
@@ -1655,13 +1992,14 @@ impl Recorder {
             if self.names.after[i + 1..].is_empty() { self.names.after.pop(); }
         }
         self.names.after.push(op);
-        self.after_writes.add(w);
+        if only { self.after_native.add(w); } else { self.after_writes.add(w); }
     }
 
-    /// A pre-op that reads `r` and writes `w`.
-    fn pre_op(&mut self, op: Op, r: &Pages, w: &Pages) {
+    /// A pre-op that reads `r` and writes `w`; `beside`: but nothing there
+    /// that the batch reads.
+    fn pre_op(&mut self, op: Op, r: &Pages, w: &Pages, beside: bool) {
         self.steady.ctx = u32::MAX;
-        if self.writes_hit(r) || self.writes_hit(w) || w.hits(&self.breads) || r.hits(&self.names.late) || w.hits(&self.names.late) {
+        if self.writes_hit(r) || self.writes_hit(w) || !beside && w.hits(&self.breads) || r.hits(&self.names.late) || w.hits(&self.names.late) {
             self.flush_batch();
         }
         if let Some((_, lp)) = &self.last_load
@@ -1670,7 +2008,8 @@ impl Recorder {
             self.last_load = None;
         }
         self.pre_reads.add(r);
-        self.pre_writes.add(w);
+        let only = op.kernel == Kernel::Upload && op.p[12] != 0;
+        if only { self.pre_native.add(w); } else { self.pre_writes.add(w); }
         self.pre.push(PreOp::Other(op));
     }
 
@@ -1702,12 +2041,16 @@ impl Recorder {
             p.dsay + h - 1,
         );
         let serial = sp.hits(&dp) || w > 2048 || h > 2048;
+        self.catch(&sp);
+        self.catch(&dp);
         self.alphas.forget(&dp);
         self.consumers.add(&sp);
         self.targets.add(&dp);
         // Every sample plane is copied: the destination inherits the
         // source's planes (page granularity).
         if sp.hits(&self.drawn) { self.drawn.add(&dp); }
+        if sp.hits(&self.dithered) { self.dithered.add(&dp); } else { self.dithered.remove(&dp); }
+        self.columns.lost(&dp);
         if sp.hits(&self.hi) {
             self.hi.add(&dp);
         } else {
@@ -1736,7 +2079,7 @@ impl Recorder {
             ],
             groups: if serial { 1 } else { n.div_ceil(64) },
         };
-        self.pre_op(op, &sp, &dp);
+        self.pre_op(op, &sp, &dp, false);
     }
 
     /// Complete pixels of the transfer in progress become an upload op.
@@ -1773,6 +2116,10 @@ impl Recorder {
             );
             let serial = x.w > 2048 || x.h > 2048;
             let whole = avail == x.total() && x.start == 0;
+            // Into pages drawn on before.
+            let area = Area { bp: x.bp, bw: x.bw, psm: x.psm, from: [x.sx, x.sy + r0], to: [x.sx + x.w - 1, x.sy + r1] };
+            let anew = wp.hits(&self.drawn) && !serial && x.done % x.w == 0 && avail % x.w == 0;
+            let only = anew && self.defer_uploads && self.scaled_only && self.k > 1 && Columns::whole(&area);
             self.alphas.upload(x.bp, x.bw, x.psm, x.sx, x.sy, x.w, x.h, whole.then_some(&x.words[..]));
             let op = Op {
                 kernel: Kernel::Upload,
@@ -1789,15 +2136,20 @@ impl Recorder {
                     x.sy,
                     serial as u32,
                     0,
-                    0,
+                    only as u32,
                     0,
                     x.h,
                     0,
                 ],
                 groups: if serial { 1 } else { avail.div_ceil(64) },
             };
-            self.upload(op, &wp);
+            self.upload(op, &wp, &Area { bp: x.bp, bw: x.bw, psm: x.psm, from: [x.sx + cx0, x.sy + r0], to: [x.sx + cx1, x.sy + r1] });
             self.hi.remove(&wp);
+            self.dithered.remove(&wp);
+            if anew {
+                self.columns.uploaded(&area, only);
+                self.names.tex = None;
+            }
             if self.defer_uploads && self.scaled_only && self.k >= 3 && replaced_words(&op.p).is_some() {
                 // An old render target is now a fully native texture again.
                 self.drawn.remove(&wp);
@@ -1819,13 +2171,16 @@ impl Recorder {
     fn flush_batch(&mut self) {
         if self.canvas.on {
             let (reads, writes) = (self.pre_reads, self.pre_writes);
+            if self.moves_meet(&self.pre_native) { self.resolve(); }
             self.settle(Some(&reads));
             self.leave(&writes);
         }
         self.pre_reads = Pages::default();
-        // CLUT records can go straight into the stream. Emit each
-        // consecutive range before the next non-CLUT operation.
+        // Palettes out of memory go straight into the stream, one after the
+        // other in one operation, before the next one of another kind. Known
+        // ones do not depend on each other and wait for the next that does.
         let mut base = self.stream.len();
+        let mut known: Vec<u32> = Vec::new();
         let flush = |ops: &mut Vec<Op>, start: usize, end: usize| {
             if end == start { return; }
             let mut p = [0;16];
@@ -1833,9 +2188,26 @@ impl Recorder {
             p[1] = ((end-start)/8) as u32;
             ops.push(Op { kernel: Kernel::Clut, p, groups: 1 });
         };
+        let build = |ops: &mut Vec<Op>, stream: &mut Vec<u32>, known: &mut Vec<u32>| {
+            if known.is_empty() { return; }
+            let mut p = [0; 16];
+            (p[0], p[1], p[2]) = (stream.len() as u32, known.len() as u32, 1);
+            for &i in known.iter() { stream.extend_from_slice(&self.known[i as usize]); }
+            known.clear();
+            ops.push(Op { kernel: Kernel::Clut, p, groups: p[1] });
+        };
         for op in self.pre.drain(..) {
             match op {
+                PreOp::Known(i) => {
+                    flush(&mut self.ops, base, self.stream.len());
+                    base = self.stream.len();
+                    known.push(i);
+                }
                 PreOp::Clut { load: l, src, dst, from } => {
+                    if !known.is_empty() {
+                        build(&mut self.ops, &mut self.stream, &mut known);
+                        base = self.stream.len();
+                    }
                     self.stream.extend_from_slice(&[
                         src,
                         dst,
@@ -1855,6 +2227,7 @@ impl Recorder {
             }
         }
         flush(&mut self.ops,base,self.stream.len());
+        build(&mut self.ops, &mut self.stream, &mut known);
         if !self.batch.is_empty() {
             self.targets.add(&self.bf);
             self.targets.add(&self.bz);
@@ -1871,6 +2244,7 @@ impl Recorder {
         self.names.clear();
         self.pre.extend(self.names.after.drain(..).map(PreOp::Other));
         self.pre_writes = std::mem::take(&mut self.after_writes);
+        self.pre_native = std::mem::take(&mut self.after_native);
         self.key = None;
         self.feedback = None;
         self.zkey = None;
@@ -1912,6 +2286,7 @@ impl Recorder {
     /// Bins the batch into 8 x 8 tiles; one draw op per resolution.
     fn bin(&mut self) {
         self.stat_batches += 1;
+        self.catch_up();
         if self.canvas.on {
             if self.feedback.is_none() { return self.paint(); }
             let (reads, frame, depth) = (self.breads, self.bf, self.bz);

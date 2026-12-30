@@ -21,6 +21,7 @@ macro_rules! timed {
     };
 }
 
+pub mod cores;
 pub mod disc;
 pub mod elf;
 pub mod gs;

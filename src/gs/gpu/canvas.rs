@@ -29,18 +29,18 @@
 //! the kernels' in the last bit. Only pictures above the native resolution
 //! are drawn this way.
 
-use super::record::{CW, Kernel, Op, PW, Pages, Recorder, Series, rect_pages};
+use super::record::{CW, F_DITHERED, Kernel, Op, PW, Pages, Recorder, Series, rect_pages};
 use super::{progress, surfaces};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use wgpu::*;
 
 /// The largest texture side used, and the side of the viewport.
 const SIDE: u32 = 8192;
 /// Room for unpacked textures, in texels.
-const ROOM: u32 = 1 << 22;
+const ROOM: u32 = 1 << 24;
 /// Bytes of textures from which on old sheets are given up.
 const BUDGET: u64 = 768 << 20;
 
@@ -260,7 +260,7 @@ pub(super) struct Canvas {
     turn: u32,
     pub cuts: Vec<Cut>,
     styles: Vec<Option<Option<Style>>>,
-    shelf: HashMap<[u32; 5], u32>,
+    shelf: HashMap<([u32; 5], [u32; 7]), u32>,
     /// Tiles covered by page: the lower 24 bits, the upper byte, depth.
     tiles: Vec<[u64; 3]>,
     /// The context of a plain depth fill.
@@ -351,9 +351,11 @@ const DEPTH_WRITE: u32 = 1 << 12;
 const QUAD: u32 = 1 << 13;
 const OLD: u32 = 1 << 14;
 /// The shader itself blends with the picture before (`Style::shaded`).
-const SHADED: u32 = 1 << 15;
+pub(super) const SHADED: u32 = 1 << 15;
 const ON_COLOR: u32 = 1 << 16;
 const ON_DEPTH: u32 = 1 << 17;
+/// The texture is a dithered picture (`undithered_src`).
+const UNDITHER: u32 = 1 << 18;
 const PAGE_COLOR: u32 = 1 << 28;
 const PAGE_DEPTH: u32 = 2 << 28;
 const CARRY_COLOR: u32 = 3 << 28;
@@ -375,6 +377,9 @@ struct Style {
     /// An alpha above one would take more than all of the picture, leave
     /// more than there is of it, or add more than that.
     steep: bool,
+    /// Between two colours the step above one, 129 of 128, changes at most
+    /// two of 255: many palettes have it as their highest alpha.
+    lenient: bool,
 }
 
 impl Style {
@@ -435,7 +440,7 @@ fn style(c: &[u32]) -> Option<Style> {
     }
     // The destination test is one of the picture's alpha.
     let mut old = te >> 14 & 1 != 0 && upper;
-    let (mut mix, mut wrap, mut steep) = (0, false, false);
+    let (mut mix, mut wrap, mut steep, mut lenient) = (0, false, false, false);
     if c[0] & 8 != 0 && channels & 7 != 0 {
         let (a, b, by, d) = (c[33] & 3, c[33] >> 2 & 3, c[33] >> 4 & 3, c[33] >> 6 & 3);
         let nothing = a == b || (a >= 2 && b >= 2);
@@ -451,6 +456,7 @@ fn style(c: &[u32]) -> Option<Style> {
         };
         steep = matches!((a, b, d), (0, 1, 1) | (1, 0, 0) | (1, 2.., 0 | 1)) || (c[52] == 0 && matches!((a, b, d), (2.., 1, 1)));
         steep &= by == 0 || by == 2 && c[33] >> 8 & 255 > 128;
+        lenient = by == 0 && c[52] != 0 && matches!((a, b, d), (0, 1, 1) | (1, 0, 0));
         // Without clamping only what stays in range is the same, and sums of
         // one colour all over a primitive.
         if c[52] == 0 && mix != 0 && !matches!((a, b, d), (0, 1, 1) | (1, 0, 0) | (2.., 1, 1)) {
@@ -468,7 +474,7 @@ fn style(c: &[u32]) -> Option<Style> {
     };
     let writes = |l: u32| l & (15 << CHANNELS | DEPTH_WRITE) != 0;
     let pass = look(channels, write);
-    let mut s = Style { depth: test != 0 || write, wrap, steep, ..Style::default() };
+    let mut s = Style { wrap, steep, lenient, ..Style::default() };
     let mut looks = [pass, 0];
     if te & 1 != 0 && te >> 1 & 7 != 1 {
         // Samples that fail the alpha test may still write a part.
@@ -497,7 +503,23 @@ fn style(c: &[u32]) -> Option<Style> {
         s.looks[s.count] = l;
         s.count += 1;
     }
+    // The alpha test may leave nothing that has to do with depths.
+    s.depth = (s.looks[0] | s.looks[1] | s.sure.unwrap_or(0)) & (DEPTH_WRITE | DEPTH_GREATER | DEPTH_GEQUAL) != 0;
     Some(s)
+}
+
+/// Whether two triangles have no sample in common: one lies on the far side
+/// of an edge of the other, or both meet at it.
+pub(super) fn beside(a: &[[i32; 2]; 3], b: &[[i32; 2]; 3]) -> bool {
+    let past = |a: &[[i32; 2]; 3], b: &[[i32; 2]; 3]| {
+        let side = |n: usize, p: [i32; 2]| {
+            let (o, e) = (a[n], a[(n + 1) % 3]);
+            i64::from(e[0] - o[0]) * i64::from(p[1] - o[1]) - i64::from(e[1] - o[1]) * i64::from(p[0] - o[0])
+        };
+        let turn = side(0, a[2]).signum();
+        turn == 0 || (0..3).any(|n| b.iter().all(|&p| side(n, p) * turn <= 0))
+    };
+    past(a, b) || past(b, a)
 }
 
 /// What a sum that wraps around does in every channel written: takes away
@@ -530,15 +552,60 @@ fn texture(s: &Series, c: &[u32]) -> u32 {
         _ => lo | hi < size,
     };
     // Bits 0-3, 5 and 6: texels tied to pixels, a seam, extra smoothing.
-    if s.head[1] >> 31 == 0 || s.head[2] & if s.shape == 6 { 0x60 } else { 0x6f } != 0 || c[4].max(c[5]) > 10 || mipmapped(c)
+    if s.head[1] >> 31 == 0 || s.head[2] & if s.shape == 6 { 0x60 } else { 0x6f } != 0 || c[4].max(c[5]) > 10 || !levels_unpack(s.shape, c)
         || !inside(c[10], c[12], c[13], w) || !inside(c[11], c[14], c[15], h) {
         return TEX_ANY;
     }
     TEX_PLAIN
 }
 
+/// Levels of detail in an unpacked texture: each half the one before, and
+/// only for triangles.
+fn levels_unpack(shape: u32, c: &[u32]) -> bool {
+    !mipmapped(c) || shape != 6 && c[17] <= 6 && c[4].min(c[5]) >= c[17]
+}
+
 fn mipmapped(c: &[u32]) -> bool {
     c[17] != 0 && (2..=5).contains(&c[19])
+}
+
+/// Texels read between the corners (S, T, Q, U and V of each), both ends
+/// included. `None` if they are not a plain rectangle of the texture.
+pub(super) fn texels(corners: impl Iterator<Item = [u32; 5]>, c: &[u32], k: u32) -> Option<[u32; 4]> {
+    let size = [1i64 << c[4].min(10), 1i64 << c[5].min(10)];
+    let linear = c[18] != 0 || matches!(c[19], 1 | 4 | 5 | 7);
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for [s, t, q, u, v] in corners {
+        let at = if c[0] & 16 != 0 {
+            [u as i32 as f64, v as i32 as f64]
+        } else {
+            let q = f64::from(f32::from_bits(q));
+            if q.is_nan() || q <= 0.0 { return None; }
+            [(s, size[0]), (t, size[1])].map(|(a, size)| f64::from(f32::from_bits(a)) / q * size as f64 * 16.0)
+        };
+        for a in 0..2 {
+            if !at[a].is_finite() { return None; }
+            lo[a] = lo[a].min(at[a]);
+            hi[a] = hi[a].max(at[a]);
+        }
+    }
+    let mut out = [0; 4];
+    for a in 0..2 {
+        let half = if linear { 8.0 } else { 0.0 };
+        let step = if linear { 1.0 / f64::from(k) } else { 0.0 };
+        let (from, to) = (((lo[a] - half) / 16.0).floor(), ((hi[a] - half - 0.01) / 16.0 + step).floor().max(((lo[a] - half) / 16.0).floor()));
+        let (min, max, last) = (f64::from(c[12 + 2 * a]), f64::from(c[13 + 2 * a]), size[a] as f64 - 1.0);
+        let (from, to) = match c[10 + a] {
+            // A filter at the edge, but not a picture repeated.
+            0 if from < -1.0 || to > last + 1.0 => return None,
+            0 | 1 => (from.clamp(0.0, last), to.clamp(0.0, last)),
+            2 => (from.min(max).max(min), to.min(max).max(min)),
+            _ => return None,
+        };
+        out[a] = from as u32;
+        out[a + 2] = to as u32;
+    }
+    Some(out)
 }
 
 /// Every page a texture may be read from.
@@ -642,6 +709,46 @@ impl Recorder {
             let lost = s.have.both(&pages.whole(s.parts()));
             if lost.any() { self.lose(i, &lost); }
         }
+    }
+
+    /// Whether moves noted for later have to do with `pages`.
+    pub(super) fn moves_meet(&self, pages: &Pages) -> bool {
+        pages.whole(7).both(&self.canvas.moves.touched).any()
+    }
+
+    /// The pages the batch draws on get what only native memory has, but for
+    /// those it covers.
+    pub(super) fn catch_up(&mut self) {
+        let mut on = self.bf;
+        on.add(&self.bz);
+        let due = Set(self.columns.late(&on.physical_pages()));
+        if !due.any() { return; }
+        let hidden = if self.canvas.on && self.feedback.is_none() { self.hidden().both(&due) } else { Set::default() };
+        self.columns.forget(&hidden.0);
+        let left = due.without(&hidden);
+        if !left.any() { return; }
+        if self.canvas.on {
+            // Of some all is new: no need to save what a sheet has.
+            let alone = Set(self.columns.alone(&left.0));
+            self.leave(&Pages::of(&left.without(&alone).0));
+            if self.moves_meet(&Pages::of(&alone.0)) { self.resolve(); }
+            for i in 0..self.canvas.sheets.len() {
+                if self.canvas.sheets[i].is_some_and(|s| s.have.both(&alone).any()) { self.lose(i, &alone); }
+            }
+        }
+        let op = self.fill(&left.0);
+        self.ops.extend(op);
+    }
+
+    /// Pages of the frame the batch covers whatever was there, in all bits.
+    fn hidden(&mut self) -> Set {
+        let sprite = |r: &Recorder, i: usize| r.prims[r.batch_at(i) * PW] == 6;
+        if self.batch.len() > 256 || !sprite(self, 0) { return Set::default(); }
+        let series = std::mem::take(&mut self.series);
+        for s in &series { self.style_of(s); }
+        self.series = series;
+        let all = Stretch { canvas: true, fresh: false, from: 0, to: self.batch.len(), rect: [0; 4], area: 0, color: true, depth: false, old: None };
+        self.covered(&all)[1]
     }
 
     /// A sheet's copy of pages is no longer good.
@@ -863,7 +970,7 @@ impl Recorder {
         let k = self.k;
         let style = (*self.canvas.styles[i].get_or_insert_with(|| if c[37] * 64 * k <= SIDE { style(c) } else { None }))?;
         let fixed = c[33] >> 4 & 3 == 2;
-        Some(if style.steep && (fixed || self.alphas_of(s, c)[1] > 128) { style.shaded() } else { style })
+        Some(if style.steep && (fixed || self.alphas_of(s, c)[1] > 128 + u32::from(style.lenient)) { style.shaded() } else { style })
     }
 
     /// The lowest alpha of a sample, and one that some may have.
@@ -1055,42 +1162,9 @@ impl Recorder {
     /// Texels the primitives read, both ends included. `None` if they are not
     /// a plain rectangle of the texture.
     fn footprint(&self, first: usize, n: usize, c: &[u32; CW]) -> Option<[u32; 4]> {
-        let size = [1i64 << c[4].min(10), 1i64 << c[5].min(10)];
-        let linear = c[18] != 0 || matches!(c[19], 1 | 4 | 5 | 7);
-        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-        for p in self.prims[first * PW..][..n * PW].chunks_exact(PW) {
-            for v in (4..if p[0] == 6 { 24 } else { 34 }).step_by(10) {
-                let at = if c[0] & 16 != 0 {
-                    [p[v + 8] as i32 as f64, p[v + 9] as i32 as f64]
-                } else {
-                    let q = f64::from(f32::from_bits(p[v + 7]));
-                    if q.is_nan() || q <= 0.0 { return None; }
-                    [0, 1].map(|a| f64::from(f32::from_bits(p[v + 5 + a])) / q * size[a] as f64 * 16.0)
-                };
-                for a in 0..2 {
-                    if !at[a].is_finite() { return None; }
-                    lo[a] = lo[a].min(at[a]);
-                    hi[a] = hi[a].max(at[a]);
-                }
-            }
-        }
-        let mut out = [0; 4];
-        for a in 0..2 {
-            let half = if linear { 8.0 } else { 0.0 };
-            let step = if linear { 1.0 / f64::from(self.k) } else { 0.0 };
-            let (from, to) = (((lo[a] - half) / 16.0).floor(), ((hi[a] - half - 0.01) / 16.0 + step).floor().max(((lo[a] - half) / 16.0).floor()));
-            let (min, max, last) = (f64::from(c[12 + 2 * a]), f64::from(c[13 + 2 * a]), size[a] as f64 - 1.0);
-            let (from, to) = match c[10 + a] {
-                // A filter at the edge, but not a picture repeated.
-                0 if from < -1.0 || to > last + 1.0 => return None,
-                0 | 1 => (from.clamp(0.0, last), to.clamp(0.0, last)),
-                2 => (from.min(max).max(min), to.min(max).max(min)),
-                _ => return None,
-            };
-            out[a] = from as u32;
-            out[a + 2] = to as u32;
-        }
-        Some(out)
+        texels(self.prims[first * PW..][..n * PW].chunks_exact(PW).flat_map(|p| {
+            (4..if p[0] == 6 { 24 } else { 34 }).step_by(10).map(|v| [p[v + 5], p[v + 6], p[v + 7], p[v + 8], p[v + 9]])
+        }), c, self.k)
     }
 
     /// The sheet the texture of `n` primitives lies in, if there is one.
@@ -1151,8 +1225,10 @@ impl Recorder {
     /// are drawn after them. A few primitives, like those of a display, are
     /// cut into groups so that none of these samples lands on a later
     /// primitive that would have covered it. Within a large mesh it may: its
-    /// edges then lie over what the mesh has behind them.
-    fn apart(&self, all: Range<usize>) -> Vec<Range<usize>> {
+    /// edges then lie over what the mesh has behind them. `exact`: triangles
+    /// fill nothing but the samples between their corners, so that the parts
+    /// of a strip do not touch each other.
+    fn apart(&self, all: Range<usize>, exact: bool) -> Vec<Range<usize>> {
         if all.len() > 64 { return vec![all]; }
         // The pixels and the depths of a primitive.
         let spot = |i: usize| {
@@ -1164,13 +1240,17 @@ impl Recorder {
                 b[2 + a] = b[2 + a].min((far + 15 >> 4) - 1);
             }
             let z = |n: usize| p[6 + 10 * n];
-            if p[0] == 6 { (b, z(1), z(1)) } else { (b, z(0).min(z(1)).min(z(2)), z(0).max(z(1)).max(z(2))) }
+            let at = [0, 1, 2].map(|n| [p[4 + 10 * n] as i32, p[5 + 10 * n] as i32]);
+            if p[0] == 6 { (b, z(1), z(1), None) } else { (b, z(0).min(z(1)).min(z(2)), z(0).max(z(1)).max(z(2)), exact.then_some(at)) }
         };
         let spots: Vec<_> = all.clone().map(spot).collect();
         let mut out = Vec::new();
         let mut start = 0;
-        for (j, (b, low, _)) in spots.iter().enumerate() {
-            let hidden = spots[start..j].iter().any(|(a, _, high)| { let (x, y) = overlap(a, b); x > 0 && y > 0 && low <= high });
+        for (j, (b, low, _, at)) in spots.iter().enumerate() {
+            let hidden = spots[start..j].iter().any(|(a, _, high, by)| {
+                let (x, y) = overlap(a, b);
+                x > 0 && y > 0 && low <= high && !at.zip(*by).is_some_and(|(a, b)| beside(&a, &b))
+            });
             if hidden {
                 out.push(all.start + start..all.start + j);
                 start = j;
@@ -1193,13 +1273,17 @@ impl Recorder {
         let own = [s.color.then(|| self.sheet_for(frame, width, 0, rows)), depth.map(|(z, psm)| self.sheet_for(z, width, psm, rows))];
         // Its draws, and the textures to unpack for them.
         let first_cut = self.canvas.cuts.len();
-        let mut table: Vec<u32> = Vec::new();
+        // For each 256 texels which they are, and of each texture a primitive
+        // that has it and where it goes (`unpack_tiles`).
+        let (mut table, mut kinds): (Vec<u32>, Vec<u32>) = Default::default();
         let mut next = 0;
         self.canvas.shelf.clear();
         let mut written = 0;
         // What it reads of the picture before: pages, and where.
         let mut need = [Set::default(); 2];
         let mut rects: [Vec<([i32; 4], u32)>; 2] = Default::default();
+        // Counts that go down wait for all that go up, and the alpha they write.
+        let (mut downs, mut worth): (Vec<Cut>, Option<u32>) = Default::default();
         let start = self.series.partition_point(|t| (t.first + t.count) as usize <= s.from);
         for t in start..self.series.len() {
             let t = self.series[t];
@@ -1214,6 +1298,28 @@ impl Recorder {
                 Some(l) if self.passes(&t, &c) => ([l, 0], 1),
                 _ => (st.looks, st.count),
             };
+            // The canvas stops at the ends of the range: a sum that wraps
+            // around first goes up, then down, over all primitives that only
+            // count. Of the alpha the last one remains.
+            let counts = st.wrap && looks[..count].iter().all(|l| l & (DEPTH_WRITE | OLD) == 0);
+            let alphas = counts && looks[..count].iter().any(|l| l & 8 << CHANNELS != 0);
+            let alpha = |i: usize| {
+                let p = &self.prims[(first + i) * PW..][..PW];
+                (if quad { p[18] } else if c[0] & 1 == 0 { p[36] } else { p[8] }) >> 24
+            };
+            let same = alphas.then(|| alpha(0)).filter(|&a| (1..n).all(|i| alpha(i) == a));
+            if !counts {
+                downs.drain(..).for_each(|cut| self.canvas.cut(first_cut, cut));
+                worth = None;
+            } else if alphas && worth.is_some() && worth != same {
+                // Another alpha: theirs has to be there before.
+                for cut in downs.iter_mut().filter(|cut| cut.look & 8 << CHANNELS != 0) {
+                    self.canvas.cut(first_cut, Cut { look: cut.look & !(7 << CHANNELS | MIX_GAIN), ..*cut });
+                    cut.look &= !(8 << CHANNELS);
+                }
+                worth = None;
+            }
+            worth = same.or(worth);
             let mut tex = texture(&t, &c);
             // The record of the sheet, or where the unpacked texture starts.
             let (mut leaf, mut at) = (0, 0);
@@ -1230,35 +1336,43 @@ impl Recorder {
                 } else {
                     self.settle(Some(&texture_pages(&c)));
                 }
-            } else if tex != 0 && c[4].max(c[5]) <= 10 && !mipmapped(&c) {
+            } else if tex != 0 && c[4].max(c[5]) <= 10 && levels_unpack(t.shape, &c) {
                 // Only an indexed texture has a palette.
                 let palette = if matches!(c[3], 0x13 | 0x14 | 0x1b | 0x24 | 0x2c) { u32::MAX } else { 0xff00_0000 };
                 let key = [c[1] | c[2] << 14 | c[3] << 20 | c[8] << 26, c[4] | c[5] << 4 | c[9] << 8 | c[43] << 16 | c[44] << 24,
                     c[45], place & palette, c[22]];
-                let size = 1u32 << (c[4] + c[5]);
+                let whole = 1u32 << (c[4] + c[5]);
+                let levels = if mipmapped(&c) { c[17] } else { 0 };
+                let size: u32 = (0..=levels).map(|l| whole >> (2 * l)).sum();
+                let tiles: u32 = (0..=levels).map(|l| (whole >> (2 * l)).div_ceil(256)).sum();
                 let area = |b: &[i32; 4]| ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as u32;
+                // The other levels are part of what it is.
+                let key = (key, if levels == 0 { [0; 7] } else { std::array::from_fn(|l| match l { 0 => levels, l if l as u32 <= levels => c[22 + l], _ => 0 }) });
                 let start = match self.canvas.shelf.get(&key) {
                     Some(&start) => start,
-                    None if next + size > ROOM - 1 => 0,
+                    None if next + size > ROOM - 1 || table.len() as u32 + tiles > 65535 => 0,
                     // A sprite may want only a small part.
                     None if quad && self.batch[boxes.clone()].iter().map(|(_, b)| area(b)).sum::<u32>() < size / 4 => 0,
                     None => {
-                        for start in (0..size).step_by(256) { table.extend_from_slice(&[first as u32, start]); }
+                        let texture = kinds.len() as u32 / 2;
+                        for l in 0..=levels {
+                            table.extend((0..(whole >> (2 * l)).div_ceil(256)).map(|tile| texture << 16 | l << 13 | tile));
+                        }
                         next += size;
                         let start = next - size + 1;
                         self.canvas.shelf.insert(key, start);
-                        // Where the texels go (`unpack_tiles`).
-                        self.prims[first * PW + 3] |= start << 10;
+                        kinds.extend([first as u32, start]);
                         start
                     }
                 };
                 at = start;
                 if start == 0 { tex = TEX_ANY; }
             }
+            if tex == TEX_ANY && place & F_DITHERED != 0 { tex |= UNDITHER; }
             let scissor = [c[29] * k, c[31] * k, (c[30] + 1 - c[29]) * k, (c[32] + 1 - c[31]) * k];
             // Flat opaque panels fill the native pixels they cover.
             let panel = !quad && flags & 128 == 0;
-            let groups = if count == 2 { self.apart(boxes.clone()) } else { vec![boxes.clone()] };
+            let groups = if count == 2 { self.apart(boxes.clone(), !quad && !panel) } else { vec![boxes.clone()] };
             for group in groups {
                 let (first, n) = (first + group.start - boxes.start, group.len());
                 for look in &looks[..count] {
@@ -1267,32 +1381,29 @@ impl Recorder {
                     let old = if look & OLD != 0 { SELF } else { 0 };
                     let mut cut = Cut { look, first: first as u32, count: n as u32, instance: at << 1, reads: [leaf, old], scissor };
                     if st.wrap {
-                        cut.count = 1;
-                        // The canvas stops at the ends of the range. Where no
-                        // order shows, a count first goes up, then down.
-                        let turns: &[Option<bool>] = if look & (8 << CHANNELS | DEPTH_WRITE) == 0 { &[Some(false), Some(true)] } else { &[None] };
-                        for turn in turns {
-                            for i in 0..n {
-                                let p = &self.prims[(first + i) * PW..][..PW];
-                                let less = takes_away(p, &c, st.channels()) == Some(true);
-                                if turn.is_some_and(|t| t != less) { continue; }
-                                cut.look = look & !MIX_GAIN | if less { MIX_LESS } else { MIX_COVER };
-                                cut.first = (first + i) as u32;
-                                self.canvas.cut(first_cut, cut);
-                            }
+                        let mixed = alphas && same.is_none();
+                        let sums = if mixed { look & !(8 << CHANNELS) } else { look };
+                        for i in 0..n {
+                            let p = &self.prims[(first + i) * PW..][..PW];
+                            let less = takes_away(p, &c, st.channels()) == Some(true);
+                            let cut = Cut { look: sums & !MIX_GAIN | if less { MIX_LESS } else { MIX_COVER }, first: (first + i) as u32, count: 1, ..cut };
+                            if less && counts { downs.push(cut); } else { self.canvas.cut(first_cut, cut); }
                         }
-                        continue;
+                        if !mixed { continue; }
+                        cut.look = look & !(7 << CHANNELS | MIX_GAIN);
                     }
                     if panel { self.canvas.cut(first_cut, Cut { instance: cut.instance | 1, ..cut }); }
                     self.canvas.cut(first_cut, cut);
                 }
             }
         }
+        downs.drain(..).for_each(|cut| self.canvas.cut(first_cut, cut));
         if !table.is_empty() {
             let mut p = [0; 16];
             (p[1], p[13]) = (k, self.stream.len() as u32);
-            self.ops.push(Op { kernel: Kernel::Unpack, p, groups: table.len() as u32 / 2 });
+            self.ops.push(Op { kernel: Kernel::Unpack, p, groups: table.len() as u32 });
             self.stream.append(&mut table);
+            self.stream.append(&mut kinds);
             self.cache_words = self.cache_words.max(next);
         }
         if self.canvas.cuts.len() == first_cut { return; }
@@ -1749,11 +1860,15 @@ pub(super) struct Programs {
     links: BindGroupLayout,
     draw: PipelineLayout,
     module: ShaderModule,
+    /// For the looks with `UNDITHER`, made for the first of them.
+    undither: std::sync::OnceLock<ShaderModule>,
     settle: ComputePipeline,
     looks: Mutex<HashMap<u32, RenderPipeline>>,
     cache: Option<PipelineCache>,
     /// Pipelines the cache on disk does not have.
     pub made: AtomicU32,
+    /// Whether to print looks that are made from now on.
+    tell: AtomicBool,
     /// Bound where a draw reads no texture.
     blank: TextureView,
 }
@@ -1805,11 +1920,25 @@ fn common_looks() -> Vec<u32> {
 
 /// More of them, seen in games: sums and differences in single channels,
 /// picture tests, sprites cut out of sheets or with a depth of their own.
-const SEEN: [u32; 51] = [
+/// `ARUANPS2_LOOKS` prints the ones a game needs that are not made yet.
+const SEEN: [u32; 65] = [
     0x12080, 0x163e0, 0x30490, 0x304a0, 0x349d1, 0x32600, 0x325c7, 0x327c7, 0x367d6, 0x367d7, 0x307e0, 0x123e7, 0x327dd, 0x32bd2,
     0x333d2, 0x3c7cd, 0x3e7ce, 0x101c7, 0x103dd, 0x123f0, 0x163d6, 0x30471, 0x30472, 0x304b1, 0x304b2, 0x30531, 0x30532, 0x313d3,
     0x323e2, 0x323e7, 0x325d9, 0x325da, 0x331f0, 0x333d1, 0x335d6, 0x337d2, 0x337d5, 0x343d2, 0x343d3, 0x34bd0, 0x3f5c2,
     0x315d4, 0x331d0, 0x333d0, 0x335d2, 0x337d6, 0x369d2, 0x36bd2, 0x327de, 0x12200, 0x317d4,
+    0x163d3, 0x307e1, 0x327d9, 0x327da, 0x337c0, 0x337d1, 0x337d3, 0x363d3, 0x367d3, 0x3c7c9, 0x3c7ca, 0x3d7c1, 0x3d7c5, 0x3d7c6,
+];
+
+/// Those only one game or another needs, most wanted first. They would make a
+/// first start longer for everybody and are made while the game runs.
+const LATER: [u32; 86] = [
+    0x337d0, 0x3f3c2, 0x123e2, 0x333c2, 0x32bda, 0x331d2, 0x33bc2, 0x33bd6, 0x3d3c2, 0x3e3c2, 0x303d3, 0x307c3, 0x103d5, 0x303d5,
+    0x32bd1, 0x32bd9, 0x33bd5, 0x123d7, 0x305d8, 0x323e0, 0x3f7c0, 0x103d6, 0x103e2, 0x301d6, 0x303d6, 0x30602, 0x331c2, 0x333d6,
+    0x351d6, 0x357d2, 0x363d6, 0x373d2, 0x377d2, 0x3c5ca, 0x3f7c2, 0x10203, 0x103c3, 0x103c7, 0x143d3, 0x303c3, 0x30603, 0x307d7,
+    0x307db, 0x313c3, 0x313d7, 0x317c3, 0x317d3, 0x317d7, 0x357d3, 0x103e1, 0x123e1, 0x301d5, 0x303e1, 0x323e1, 0x329d1, 0x333d5,
+    0x335d1, 0x335d5, 0x337c5, 0x347d1, 0x351d5, 0x355d5, 0x357d1, 0x373d1, 0x377d1, 0x3c5c9, 0x121e0, 0x123e0, 0x143d0, 0x161d0,
+    0x163d7, 0x301d4, 0x313e0, 0x317c4, 0x321d4, 0x323d7, 0x323f0, 0x325c8, 0x33200, 0x333c3, 0x337c4, 0x33bd0, 0x363d7, 0x37000,
+    0x371c0, 0x3f1c0,
 ];
 
 /// Roughly the seconds a driver needs for one.
@@ -1865,7 +1994,7 @@ impl Programs {
             compilation_options: Default::default(),
         });
         let blank = texture_view(device, &Room { depth: false, width: 1, height: 1 });
-        let programs = Programs { device: device.clone(), layout, links, draw, module, settle, looks: Default::default(), cache, made: AtomicU32::new(0), blank };
+        let programs = Programs { device: device.clone(), layout, links, draw, module, undither: Default::default(), settle, looks: Default::default(), cache, made: AtomicU32::new(0), tell: AtomicBool::new(false), blank };
         // The large kernels are on their way at the same time.
         let looks = Mutex::new(common_looks().into_iter());
         let next = || looks.lock().unwrap_or_else(|p| p.into_inner()).next();
@@ -1875,6 +2004,7 @@ impl Programs {
                 s.spawn(|| while let Some(look) = next() { progress::make(effort(look), || programs.look(look)); });
             }
         });
+        programs.tell.store(std::env::var_os("ARUANPS2_LOOKS").is_some(), Ordering::Relaxed);
         programs
     }
 
@@ -1888,9 +2018,23 @@ impl Programs {
         if let Some(p) = self.looks.lock().unwrap_or_else(|p| p.into_inner()).get(&look) {
             return p.clone();
         }
+        if self.tell.load(Ordering::Relaxed) { eprintln!("GS canvas: look 0x{look:x} was not prepared"); }
+        self.add(look)
+    }
+
+    fn add(&self, look: u32) -> RenderPipeline {
         let p = self.make(look);
         self.made.fetch_add(1, Ordering::Relaxed);
         self.looks.lock().unwrap_or_else(|p| p.into_inner()).entry(look).or_insert(p).clone()
+    }
+
+    /// Makes the rest of the known ones, one after the other: for a thread
+    /// beside the game.
+    pub fn rest(&self) {
+        for look in LATER {
+            let there = self.looks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&look);
+            if !there { self.add(look); }
+        }
     }
 
     fn make(&self, look: u32) -> RenderPipeline {
@@ -1926,13 +2070,18 @@ impl Programs {
             blend: mix.map(|color| BlendState { color, alpha }),
             write_mask: ColorWrites::from_bits_truncate(channels),
         })];
+        let module = if look & UNDITHER == 0 { &self.module } else {
+            self.undither.get_or_init(|| self.device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("GS canvas, dithered pictures"), source: ShaderSource::Wgsl(super::undithered_src().into()),
+            }))
+        };
         self.device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("GS canvas"),
             layout: Some(&self.draw),
             cache: self.cache.as_ref(),
-            vertex: VertexState { module: &self.module, entry_point: Some(vertex), buffers: &[], compilation_options: Default::default() },
+            vertex: VertexState { module, entry_point: Some(vertex), buffers: &[], compilation_options: Default::default() },
             fragment: Some(FragmentState {
-                module: &self.module,
+                module,
                 entry_point: Some(fragment),
                 targets: if look & ON_COLOR != 0 { &color } else { &[] },
                 compilation_options: PipelineCompilationOptions { constants: match look >> 28 { 0 => &constants, 3 => &constants[..1], _ => &[] }, ..Default::default() },
@@ -2116,7 +2265,8 @@ fn every_common_look_is_made_once() {
     let mut looks = common_looks();
     assert!(looks.len() > 200 && looks.iter().all(|&l| effort(l) > 0.0));
     let all = looks.len();
+    looks.extend(LATER);
     looks.sort_unstable();
     looks.dedup();
-    assert_eq!(looks.len(), all);
+    assert_eq!(looks.len(), all + LATER.len());
 }

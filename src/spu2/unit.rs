@@ -369,8 +369,9 @@ impl Core {
     }
 
     /// One 48 kHz tick. `ext` is the external input (core 0's output for
-    /// core 1). Returns this core's output.
-    pub fn tick(&mut self, ext: [i32; 2], mem: &mut SoundMem) -> [i32; 2] {
+    /// core 1), `open` the same before it was cut to 16 bits. Returns this
+    /// core's output both ways; the open one never comes back to the machine.
+    pub fn tick(&mut self, ext: [i32; 2], open: [i32; 2], mem: &mut SoundMem) -> ([i32; 2], [i32; 2]) {
         // Key on / off written since the last tick. Assumption (SPU2): when
         // both hit a voice in one tick, the key on wins.
         if self.kon | self.koff != 0 {
@@ -464,6 +465,10 @@ impl Core {
         let wet_l = pick(MMIX_MSNDEL, wet[0]) + pick(MMIX_MINEL, min[0]) + pick(MMIX_SINEL, sin[0]);
         let wet_r = pick(MMIX_MSNDER, wet[1]) + pick(MMIX_MINER, min[1]) + pick(MMIX_SINER, sin[1]);
 
+        let min_open = [0, 1].map(|c| ((open[c] as i64 * vol(AVOLL + c) as i64) >> 15) as i32);
+        let open_l = pick(MMIX_MSNDL, dry[0]) + pick(MMIX_MINL, min_open[0]) + pick(MMIX_SINL, sin[0]);
+        let open_r = pick(MMIX_MSNDR, dry[1]) + pick(MMIX_MINR, min_open[1]) + pick(MMIX_SINR, sin[1]);
+
         let regs = self.reverb_regs();
         let fx = self.attr() & ATTR_FX != 0;
         let rev = self
@@ -473,10 +478,14 @@ impl Core {
 
         volume_tick(self.vregs[MVOLL], &mut self.mvol[0]);
         volume_tick(self.vregs[MVOLL + 1], &mut self.mvol[1]);
-        [
-            sat16((sat16(sat16(dry_l) + rev[0]) * self.mvol[0].level) >> 15),
-            sat16((sat16(sat16(dry_r) + rev[1]) * self.mvol[1].level) >> 15),
-        ]
+        let full = |v: i32, c: usize| (((v + rev[c]) as i64 * self.mvol[c].level as i64) >> 15) as i32;
+        (
+            [
+                sat16((sat16(sat16(dry_l) + rev[0]) * self.mvol[0].level) >> 15),
+                sat16((sat16(sat16(dry_r) + rev[1]) * self.mvol[1].level) >> 15),
+            ],
+            [full(open_l, 0), full(open_r, 1)],
+        )
     }
 
     pub fn save(&self, w: &mut Writer) {

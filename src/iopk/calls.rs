@@ -1021,30 +1021,8 @@ impl IopKernel {
             "QueryMemSize" => self.ret(IOP_RAM_SIZE as u32),
             "QueryMaxFreeMemSize" => self.ret(self.free_max()),
             "QueryTotalFreeMemSize" => self.ret(self.free_total()),
-            "QueryBlockTopAddress" => {
-                let a = a0 & 0x1F_FFFF;
-                let r = match self
-                    .k
-                    .blocks
-                    .iter()
-                    .find(|b| (b.addr..b.addr + b.size).contains(&a))
-                {
-                    Some(b) => b.addr,
-                    None => a | 0x8000_0000,
-                };
-                self.ret(r);
-            }
-            "QueryBlockSize" => {
-                let a = a0 & 0x1F_FFFF;
-                let r = self
-                    .k
-                    .blocks
-                    .iter()
-                    .find(|b| b.addr == a)
-                    .map(|b| b.size)
-                    .unwrap_or(0);
-                self.ret(r);
-            }
+            "QueryBlockTopAddress" => self.ret(self.block_top(a0)),
+            "QueryBlockSize" => self.ret(self.block_size(a0)),
             "Kprintf" => {
                 let s = self.format(0, 1);
                 self.tty_line(&s);

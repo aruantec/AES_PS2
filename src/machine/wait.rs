@@ -9,14 +9,20 @@
 //! state is known at every cycle without running it. The machine keeps its
 //! service points, writes the loop's stores at each of them, and drops the
 //! proof as soon as a value the loop reads, its code or an interrupt line
-//! changes. Every instruction accepted here takes one cycle.
+//! changes. Every instruction accepted here takes one cycle, but for system
+//! calls that only return a value or count a semaphore ([`PlainCall`]): the
+//! idle thread of a game may ask an empty queue for work all the time.
+//!
+//! [`PlainCall`]: crate::hle::PlainCall
 use crate::bus::{Bus, RAM_MASK, RAM_WINDOW_END};
-use aruanps2_ee::{Ee, Inst, Op, decode, reg};
+use aruanps2_ee::{EXCEPTION_CYCLES, Ee, HLE_CYCLES, Inst, Op, decode, reg, status};
 
 /// Longest trip in instructions.
-const TRIP: usize = 64;
-const SLOTS: usize = 4;
-const LOADS: usize = 8;
+const TRIP: usize = 192;
+const SLOTS: usize = 24;
+const LOADS: usize = 40;
+/// Pages its code lies in.
+const PAGES: usize = 8;
 
 /// A register or stored word on trip n: `v + n * d`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +46,8 @@ enum Place {
 struct Step {
     pc: u32,
     inst: Inst,
+    /// Cycles from the start of the trip.
+    at: u32,
 }
 
 /// A value the loop reads and never writes.
@@ -78,7 +86,13 @@ enum Pass {
 
 pub(super) struct Wait {
     steps: Vec<Step>,
+    /// Length of a trip in instructions, and in cycles.
     trip: usize,
+    span: u64,
+    /// The instructions that are system calls.
+    calls: Vec<usize>,
+    /// Semaphores and how far this trip moved their counts so far.
+    counts: Vec<(u32, i32)>,
     regs: [Line; 32],
     base: [Line; 32],
     from: (u32, u32, bool),
@@ -99,7 +113,8 @@ pub(super) struct Wait {
     pub devices: bool,
     /// What the data cache hid at the proof (`crate::dcache`).
     apart: u64,
-    last: u32,
+    /// Where the last slices ended.
+    last: [u32; 4],
     skip: [u8; 256],
     back: [u8; 256],
     /// Cycles the EE did not have to execute.
@@ -112,6 +127,9 @@ impl Default for Wait {
         Wait {
             steps: Vec::with_capacity(TRIP),
             trip: 0,
+            span: 0,
+            calls: Vec::new(),
+            counts: Vec::new(),
             regs: [Line::default(); 32],
             base: [Line::default(); 32],
             from: (0, 0, false),
@@ -120,12 +138,12 @@ impl Default for Wait {
             stores: Vec::with_capacity(SLOTS),
             loads: Vec::with_capacity(LOADS),
             changes: Vec::new(),
-            pages: Vec::with_capacity(2),
+            pages: Vec::with_capacity(PAGES),
             trips: 0,
             limit: 0,
             devices: false,
             apart: 0,
-            last: 0,
+            last: [0; 4],
             skip: [0; 256],
             back: [0; 256],
             #[cfg(test)]
@@ -222,12 +240,13 @@ fn overlap(a: Place, n: u32, b: Place, m: u32) -> bool {
 }
 
 impl Wait {
-    /// The EE ended this slice next to where it ended the last one, and the
-    /// loop around `pc` did not just turn out to be something else.
+    /// The EE ended this slice next to where it ended one of the last (a loop
+    /// may lead through a few functions), and the loop around `pc` did not
+    /// just turn out to be something else.
     #[inline]
     pub fn likely(&mut self, pc: u32) -> bool {
-        let near = pc.wrapping_sub(self.last).wrapping_add(128) <= 256;
-        self.last = pc;
+        let near = self.last.iter().any(|l| pc.wrapping_sub(*l).wrapping_add(128) <= 256);
+        self.last = [pc, self.last[0], self.last[1], self.last[2]];
         if !near { return false; }
         let skip = &mut self.skip[(pc >> 2) as usize & 255];
         if *skip == 0 { return true; }
@@ -263,13 +282,20 @@ impl Wait {
         for (l, g) in self.regs.iter_mut().zip(&ee.gpr) { *l = fixed(*g as u64 as i64); }
         self.base = self.regs;
         self.trip = 0;
+        self.span = 0;
+        self.calls.clear();
+        self.counts.clear();
         let mut at = self.from;
         loop {
             at = self.step(self.trip, at, Pass::First, ee, bus)?;
             self.trip += 1;
-            if at == self.from { break; }
+            // Elsewhere in the trip the same function may have been called
+            // from another place.
+            if at == self.from && self.regs[31].v == self.base[31].v { break; }
             if self.trip == TRIP { return None; }
         }
+        if self.counts.iter().any(|c| c.1 != 0) { return None; }
+        self.counts.clear();
         // What one trip changed is the step per trip, if the proof agrees.
         for (b, l) in self.base.iter_mut().zip(&self.regs) { b.d = l.v.checked_sub(b.v)?; }
         for s in &mut self.slots {
@@ -286,10 +312,30 @@ impl Wait {
         }
         if self.slots.iter().any(|s| (s.now.v, s.now.d) != (s.first + s.d, s.d)) { return None; }
         let compare = ee.cop0[reg::COMPARE].wrapping_sub(ee.cop0[reg::COUNT]);
-        self.limit = self.trips.saturating_mul(self.trip as u64).min(1 << 31);
+        self.limit = self.trips.saturating_mul(self.span).min(1 << 31);
         if compare != 0 { self.limit = self.limit.min(compare as u64); }
         if let Some(h) = &bus.hle { self.limit = self.limit.min(h.block_budget(&ee.r)); }
         Some(())
+    }
+
+    /// The loop holds system calls: not every cycle ends an instruction.
+    pub fn calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    /// How many instructions of a trip begin before its cycle `r`.
+    fn begun(&self, r: u64) -> usize {
+        self.steps[..self.trip].partition_point(|s| (s.at as u64) < r)
+    }
+
+    /// The first cycle from `done` on, counted from the start of the proof,
+    /// at which the EE would end a run: with the instruction it executes, or
+    /// between the exception of a system call and the call itself.
+    pub fn stop(&self, done: u64) -> u64 {
+        let r = done % self.span;
+        let n = self.begun(r);
+        if n == 0 || self.steps[n - 1].at as u64 + 1 == r { return done; }
+        done - r + if n == self.trip { self.span } else { self.steps[n].at as u64 }
     }
 
     /// A value is used as a whole: the load behind it may not change.
@@ -297,13 +343,14 @@ impl Wait {
         if l.raw != 0 { self.loads[l.raw as usize - 1].mask = !0; }
     }
 
-    fn place(&self, base: Line, imm: u32, size: u32, store: bool, ee: &Ee, bus: &Bus) -> Option<Place> {
+    fn place(&self, base: Line, imm: u32, size: u32, store: bool, pass: Pass, ee: &Ee, bus: &Bus) -> Option<Place> {
         if base.d != 0 { return None; }
         let va = (base.v as u32).wrapping_add(imm);
         if va & (size - 1) != 0 { return None; }
         let (pa, scratch) = ee.native_address(va, store)?;
         if scratch { return Some(Place::Scratch(pa)); }
-        if crate::jit::under_cache(ee, bus, va, pa, size) { return None; }
+        // The last trip still saw what was there before it ended the wait.
+        if !matches!(pass, Pass::Tail(_)) && crate::jit::under_cache(ee, bus, va, pa, size) { return None; }
         if pa < RAM_WINDOW_END {
             let at = pa & RAM_MASK;
             return ((at + size) as usize <= bus.ram.len()).then_some(Place::Ram(at));
@@ -321,14 +368,16 @@ impl Wait {
             if pa >= RAM_WINDOW_END { return None; }
             let page = pa & RAM_MASK & !4095;
             if !self.pages.iter().any(|p| p.0 == page) {
-                if self.pages.len() == 2 { return None; }
+                if self.pages.len() == PAGES { return None; }
                 self.pages.push((page, bus.ram.protect(page)));
             }
             let raw = u32::from_le_bytes(bus.ram[(pa & RAM_MASK) as usize..][..4].try_into().unwrap());
             if self.steps.get(n).is_none_or(|s| s.pc != pc || s.inst.raw != raw) {
                 self.steps.truncate(n);
-                self.steps.push(Step { pc, inst: decode(raw) });
+                self.steps.push(Step { pc, inst: decode(raw), at: 0 });
             }
+            self.steps[n].at = self.span as u32;
+            self.span += 1;
         }
         let i = self.steps[n].inst;
         debug_assert_eq!(self.steps[n].pc, pc);
@@ -433,7 +482,7 @@ impl Wait {
             }
             Lb | Lbu | Lh | Lhu | Lw | Lwu | Ld => {
                 let size = match i.op { Lb | Lbu => 1, Lh | Lhu => 2, Ld => 8, _ => 4 };
-                let place = self.place(s, i.imm, size, false, ee, bus)?;
+                let place = self.place(s, i.imm, size, false, pass, ee, bus)?;
                 used[1] = None;
                 let slot = self.slots.iter().find(|x| overlap(x.place, x.size, place, size));
                 let value = if let Some(x) = slot {
@@ -443,7 +492,7 @@ impl Wait {
                 } else {
                     let v = if let Pass::Tail(start) = pass {
                         let l = self.loads.iter().position(|l| l.step == n)?;
-                        let t = start + n as u64;
+                        let t = start + self.steps[n].at as u64;
                         self.changes.iter().find(|c| c.1 == l && c.0 > t).map_or(self.loads[l].seen, |c| c.2)
                     } else { read(place, size, bus, &ee.scratchpad[..]) };
                     let mut value = fixed(match i.op {
@@ -465,7 +514,7 @@ impl Wait {
             }
             Sw | Sd => {
                 let size = if i.op == Sw { 4 } else { 8 };
-                let place = self.place(s, i.imm, size, true, ee, bus)?;
+                let place = self.place(s, i.imm, size, true, pass, ee, bus)?;
                 let value = if i.op == Sw { word(t.v, t.d, &mut trips)? } else { Line { raw: 0, ..t } };
                 let k = match self.slots.iter().position(|x| overlap(x.place, x.size, place, size)) {
                     Some(k) if self.slots[k].place == place && self.slots[k].size == size => k,
@@ -480,6 +529,32 @@ impl Wait {
                 };
                 self.slots[k].now = value;
                 if pass == Pass::Proof { self.stores.push((n, k, value)); }
+            }
+            Syscall => {
+                if at.2 || ee.cop0[reg::STATUS] & (status::EXL | status::ERL | status::BEV) != 0 { return None; }
+                let (num, arg) = (self.regs[3], self.regs[4]);
+                let k = self.counts.iter().position(|c| c.0 == arg.v as u32);
+                let moved = k.map_or(0, |k| self.counts[k].1);
+                let call = bus.hle.as_ref()?.plain_call(num.v as i32, arg.v as u32, moved)?;
+                if num.d != 0 || call.count.is_some() && arg.d != 0 { return None; }
+                used = [Some(num), call.count.and(Some(arg))];
+                match (k, call.count) {
+                    (Some(k), Some(by)) => self.counts[k].1 += by,
+                    (None, Some(by)) => self.counts.push((arg.v as u32, by)),
+                    _ => {}
+                }
+                match pass {
+                    Pass::First => self.span += (EXCEPTION_CYCLES + HLE_CYCLES + call.cycles) as u64 - 1,
+                    Pass::Proof => {
+                        // The kernel looks whether the game has a handler.
+                        let place = Place::Ram(call.handler);
+                        if self.loads.len() == LOADS || read(place, 4, bus, &[]) != 0 { return None; }
+                        self.loads.push(Load { step: n, place, size: 4, mask: !0, seen: 0 });
+                        self.calls.push(n);
+                    }
+                    Pass::Tail(_) => {}
+                }
+                out = (2, Some(fixed(call.result as i64)));
             }
             _ => return None,
         }
@@ -510,7 +585,7 @@ impl Wait {
         }
         // Only the last trip's loads can still be asked for.
         if self.changes.len() > 64 {
-            let keep = now.saturating_sub(self.trip as u64);
+            let keep = now.saturating_sub(self.span);
             self.changes.retain(|c| c.0 >= keep);
         }
         true
@@ -519,7 +594,7 @@ impl Wait {
     /// Memory as the loop leaves it `done` cycles after its start.
     pub fn store(&mut self, done: u64, bus: &mut Bus, scratch: &mut [u8]) {
         if self.stores.is_empty() { return; }
-        let (n, r) = ((done / self.trip as u64) as i64, (done % self.trip as u64) as usize);
+        let (n, r) = ((done / self.span) as i64, self.begun(done % self.span));
         for (k, s) in self.slots.iter_mut().enumerate() {
             let this = self.stores.iter().rev().find(|x| x.1 == k && x.0 < r).map(|x| (x.2, n));
             let last = self.stores.iter().rev().find(|x| x.1 == k).map(|x| (x.2, n - 1));
@@ -538,18 +613,33 @@ impl Wait {
         if done == 0 { return; }
         #[cfg(test)]
         { self.stood += done; }
-        let trip = self.trip as u64;
-        let (n, r) = ((done / trip) as i64, (done % trip) as usize);
+        let (trips, r) = (done / self.span, done % self.span);
+        let n = trips as i64;
+        // The last one begun may be a system call that got no further than
+        // its exception.
+        let begun = self.begun(r);
+        let entered = self.calls.iter().copied().find(|c| c + 1 == begun && self.steps[*c].at as u64 + 1 == r);
+        let ended = begun - entered.is_some() as usize;
         for (l, b) in self.regs.iter_mut().zip(&self.base) { *l = fixed(b.v + n * b.d); }
         for s in &mut self.slots { s.now = fixed(s.first + n * s.d); }
+        self.counts.clear();
         let mut at = self.from;
-        for k in 0..r {
-            at = self.step(k, at, Pass::Tail(self.start + done - r as u64), ee, bus).expect("a proven trip");
+        for k in 0..ended {
+            at = self.step(k, at, Pass::Tail(self.start + done - r), ee, bus).expect("a proven trip");
         }
         for (i, l) in self.regs.iter().enumerate().skip(1) { ee.r.set_gpr64(i, l.v as u64); }
-        ee.retire_timed_block(done as u32, done as u32, at.0);
+        // A system call is an exception, no instruction that completes.
+        let tail = self.calls.partition_point(|c| *c < ended);
+        let made = trips * self.calls.len() as u64 + tail as u64;
+        ee.retire_timed_block((trips * self.trip as u64 + ended as u64 - made) as u32, done as u32, at.0);
         ee.r.next_pc = at.1;
         ee.r.in_delay = at.2;
+        if made != 0 {
+            let last = self.calls[if tail != 0 { tail } else { self.calls.len() } - 1];
+            ee.note_syscall(self.steps[last].pc);
+            if let Some(h) = &mut bus.hle { h.made_plain_calls(made, &self.counts); }
+        }
+        if let Some(c) = entered { ee.enter_syscall(self.steps[c].pc); }
     }
 }
 
@@ -729,6 +819,136 @@ mod tests {
         assert!(a.wait.stood > 20_000, "{}", a.wait.stood);
         same(&a, &b, "interrupt");
         assert!(a.save_state() == b.save_state());
+    }
+
+    /// An idle thread that asks an empty queue for work, through the calls of
+    /// the kernel that guard it: every run ends as when all of it is executed,
+    /// also in the middle of a call, with an interrupt on its way, and when
+    /// that wakes a thread.
+    #[test]
+    fn an_idle_thread_that_calls_the_kernel_is_proven_as_well() {
+        use crate::kernel::tests::{A0, A1, A2, A3, Asm, BASE, PARAM, RA, S0, S1, S2, STACKS, T0, V0, elf, log_of};
+        const SP: u32 = 29;
+        const QUEUE: u32 = PARAM + 0x200;
+        let (look, irq, work) = (BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
+        let sd = |a: &mut Asm, r, at| a.i(0x3f, SP, r, at);
+        let ld = |a: &mut Asm, r, at| a.i(0x37, SP, r, at);
+        // The queue: a mutex, the owner, how much there is.
+        let mut q = Asm::new();
+        q.addiu(SP, SP, -48);
+        for (r, at) in [(RA, 0), (S0, 8), (S1, 16)] { sd(&mut q, r, at); }
+        q.mov(S0, A0);
+        q.lw(A0, S0, 0);
+        q.sys(0x44);
+        q.sys(0x2f);
+        q.sw(V0, S0, 4);
+        q.lw(S1, S0, 8);
+        // Nothing comes from this one.
+        q.lw(A0, S0, 12);
+        q.sys(0x45);
+        q.lw(A0, S0, 0);
+        q.sys(0x42);
+        q.mov(V0, S1);
+        for (r, at) in [(RA, 0), (S0, 8), (S1, 16)] { ld(&mut q, r, at); }
+        q.addiu(SP, SP, 48);
+        q.jr(RA);
+        // The V-BLANK: iSignalSema for the thread that works.
+        let mut h = Asm::new();
+        h.li(T0, QUEUE);
+        h.lw(A0, T0, 16);
+        h.sys(-0x43);
+        h.i(9, 0, V0, 0);
+        h.jr(RA);
+        let mut w = Asm::new();
+        w.li(S2, QUEUE);
+        let again = w.here();
+        w.lw(A0, S2, 16);
+        w.sys(0x44);
+        w.log_imm(7);
+        w.br(4, 0, 0, again);
+        let mut m = Asm::new();
+        m.li(S2, QUEUE);
+        for (init, to) in [(1, 0), (0, 12), (0, 16)] {
+            m.li(A0, PARAM + 0x100);
+            m.li(T0, init);
+            m.sw(T0, A0, 8);
+            m.li(T0, 1);
+            m.sw(T0, A0, 4);
+            m.sys(0x40);
+            m.sw(V0, S2, to);
+        }
+        // CreateThread: function, stack, its size and the priority.
+        m.li(A0, PARAM);
+        for (v, at) in [(work, 4), (STACKS, 8), (0x1000, 12), (20, 20)] { m.li(T0, v); m.sw(T0, A0, at); }
+        m.sys(0x20);
+        m.mov(A0, V0);
+        m.i(9, 0, A1, 0);
+        m.sys(0x22);
+        for (r, v) in [(A0, 2), (A1, irq), (A2, 0), (A3, 0)] { m.li(r, v); }
+        m.sys(0x10);
+        m.li(A0, 2);
+        m.sys(0x14);
+        // Below the thread from here on.
+        m.sys(0x2f);
+        m.mov(A0, V0);
+        m.i(9, 0, A1, 100);
+        m.sys(0x29);
+        m.i(9, 0, S0, 0);
+        let idle = m.here();
+        m.mov(A0, S2);
+        m.i(3, 0, 0, 0);
+        *m.code.last_mut().unwrap() |= look >> 2;
+        m.addiu(S0, S0, 1);
+        m.br(4, V0, 0, idle);
+        m.log_imm(9);
+        m.spin();
+        let image = elf(&[(BASE, &m), (look, &q), (irq, &h), (work, &w)], 0);
+        let machine = |fast| {
+            let mut p = Ps2::load_elf(&image).unwrap();
+            p.set_recompilers(fast);
+            p
+        };
+        let (mut a, mut b) = (machine(true), machine(false));
+        let mut total = 0;
+        let runs = (0..700u64).map(|n| 1 + n * 7919 % 613).chain([400_000, 3_000_001, 77, 6_000_000, 4096, 1_234_567]);
+        for (k, n) in runs.enumerate() {
+            a.run_cycles(n);
+            b.run_cycles(n);
+            total += n;
+            same(&a, &b, &format!("run {k}"));
+            if k % 100 == 0 { assert!(a.save_state() == b.save_state(), "run {k}"); }
+        }
+        assert!(a.save_state() == b.save_state());
+        assert_eq!(log_of(&a), [7, 7]);
+        assert_eq!(b.wait.stood, 0);
+        assert!(a.wait.stood * 100 > total * 95, "only {} of {total} cycles", a.wait.stood);
+    }
+
+    /// An answer of the IOP reaches memory below a line the data cache holds,
+    /// next to a word that is polled past the cache: the wait is over, and its
+    /// last trip ends as begun.
+    #[test]
+    fn a_wait_ends_when_the_data_cache_begins_to_hide_something() {
+        let code = [i(35, 28, 2, 80), addiu(25, 25, 1), i(4, 0, 0, -3), addiu(24, 2, 1)];
+        for done in 1..=9 {
+            let ready = |fast| {
+                let mut p = machine(&code, fast, 0);
+                p.ee.set_gpr32(28, STACK | 0x2000_0000);
+                p.run_cycles(20_000);
+                p
+            };
+            let (mut a, mut b) = (ready(true), ready(false));
+            assert!(a.wait.stood > 0 && a.wait.prove(&a.ee, &mut a.bus));
+            let line = (STACK & 0x1fff_ffff) + 64;
+            let bus = &mut a.bus;
+            bus.dcache.cache_op(0x18, line, &mut bus.ram);
+            bus.ram.write_span(line as usize, 16).fill(0x11);
+            assert!(bus.dcache.sif0(line, &[0x22; 16], &bus.ram));
+            assert!(!a.wait.holds(a.ee.cycles + done, &mut a.bus, &a.ee.scratchpad[..]));
+            a.wait.finish(done, &mut a.ee, &mut a.bus);
+            b.run_cycles(done);
+            same(&a, &b, &format!("{done} cycles"));
+        }
     }
 
     /// Random loops: counters, copies, masks, comparisons, words on the

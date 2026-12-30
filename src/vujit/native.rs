@@ -123,12 +123,17 @@ pub(super) fn constants(a:&mut Assembler) {
     let abs=i32::MAX;
     let exp=0x7f80_0000;
     let top=0x7f7f_ffff;
-    let bias=(80i32<<24)^i32::MIN;
-    let limit=((96i32<<24)-1)^i32::MIN;
+    let sum_bias=(24i32<<24)^i32::MIN;
+    let sum_limit=((230i32<<24)-1)^i32::MIN;
+    let (lo, hi) = if avx2() { (76i32, 186i32) } else { (80, 175) };
+    let bias=(lo<<24)^i32::MIN;
+    let limit=(((hi - lo + 1)<<24)-1)^i32::MIN;
     dynasm!(a; .align 32; magnitude:; .i32 abs,abs,abs,abs,abs,abs,abs,abs
         ; exponent:; .i32 exp,exp,exp,exp,exp,exp,exp,exp
         ; bias_vec:; .i32 bias,bias,bias,bias,bias,bias,bias,bias
         ; limit_vec:; .i32 limit,limit,limit,limit,limit,limit,limit,limit
+        ; sum_bias_vec:; .i32 sum_bias,sum_bias,sum_bias,sum_bias,sum_bias,sum_bias,sum_bias,sum_bias
+        ; sum_limit_vec:; .i32 sum_limit,sum_limit,sum_limit,sum_limit,sum_limit,sum_limit,sum_limit,sum_limit
         ; zero:; .i32 0,0,0,0
         ; largest:; .i32 top,top,top,top
         ; reversed:);
@@ -138,15 +143,25 @@ pub(super) fn constants(a:&mut Assembler) {
 }
 
 // The hot path accepts zero and normal operands whose products and sums
-// stay in range (biased exponents 80..175), checked for both sources in one
-// vector: shifting removes the sign and doubles both the magnitude and the
+// stay in range (76..186 for AVX2 products and ACC, 24..253 for standalone
+// AVX2 sums). In a single vector, shifting removes the sign and doubles both the magnitude and the
 // range endpoints. Zero is also valid. AVX-512 can try `careful_guard`
-// out of line before the exact helper. AVX2 goes straight to that helper.
-fn guard(a:&mut Assembler,accumulate:bool,acc:Acc) {
+// out of line. AVX2 broadcast products can check the joint exponent range.
+fn guard(a:&mut Assembler,accumulate:bool,acc:Acc,wide_sum:bool,daz:bool) {
     dynasm!(a; vinserti128 ymm3,ymm0,xmm1,1; vpslld ymm3,ymm3,1
-        ; vpxor ymm5,ymm5,ymm5; vpcmpeqd ymm4,ymm3,ymm5
-        ; vpsubd ymm3,ymm3,[>bias_vec]; vpcmpgtd ymm3,ymm3,[>limit_vec]
-        ; vpandn ymm4,ymm4,ymm3);
+        ; vpxor ymm5,ymm5,ymm5);
+    if daz {
+        // Swift sets DAZ, so exponent-zero sources already behave as signed zero.
+        dynasm!(a; vpsrld ymm4,ymm3,24; vpcmpeqd ymm4,ymm4,ymm5);
+    } else {
+        dynasm!(a; vpcmpeqd ymm4,ymm3,ymm5);
+    }
+    if wide_sum {
+        dynasm!(a; vpsubd ymm3,ymm3,[>sum_bias_vec]; vpcmpgtd ymm3,ymm3,[>sum_limit_vec]);
+    } else {
+        dynasm!(a; vpsubd ymm3,ymm3,[>bias_vec]; vpcmpgtd ymm3,ymm3,[>limit_vec]);
+    }
+    dynasm!(a; vpandn ymm4,ymm4,ymm3);
     a.extend([0xc5u8,0xfc,0x50,0xc4]); // vmovmskps eax,ymm4
     if accumulate {
         if acc.held { dynasm!(a; vmovaps xmm2,xmm8); } else { dynasm!(a; vmovdqu xmm2,[rbx+ACC]); }
@@ -166,9 +181,9 @@ fn guard(a:&mut Assembler,accumulate:bool,acc:Acc) {
 ///
 /// `bounded`: earlier operations of the block wrote every lane it reads, on
 /// the main path. Their operands passed `guard` (zero, or magnitudes from
-/// 2^-47 to 2^49), so sums are multiples of 2^-70, products truncate to
-/// multiples of 2^-117 below 2^98, and truncated sums of those stay
-/// multiples of 2^-117 below 24 * 2^98: zero or normal, never near an
+/// 2^-51 to 2^60), so sums are multiples of 2^-74, products truncate to
+/// multiples of 2^-125 below 2^120, and truncated sums of those stay
+/// multiples of 2^-125 below 128 * 2^120: zero or normal, never near an
 /// overflow. The host sum is exact without looking at ACC. The out of line
 /// paths promise nothing; they leave R15D set, which sends every operation
 /// relying on this out of line as well, until a main path starts ACC over.
@@ -272,6 +287,7 @@ pub(super) struct Exits {
     arithmetic: Vec<(Label,Label,usize,bool,bool)>,
     // (entry, tail, slow, op, lanes, writes ACC) of the out-of-line careful path.
     careful: Vec<(Label,Label,Label,Fmac,i32,bool)>,
+    broadcast: Vec<(Label,Label,Label,i32)>,
     budgets: Vec<(Label,i32)>,
     mode: FpMode,
 }
@@ -287,6 +303,30 @@ impl Exits {
     // Keep exception helpers and precise mid-block budget exits outside
     // the sequential issue path. The native stack frame is still live.
     pub fn emit(self,a:&mut Assembler,pairs:&[MicroPair]) {
+        // Cold broadcast checks leave EAX unchanged on rejection.
+        for (entry,resume,reject,lanes) in self.broadcast {
+            // For a broadcast product the possible result exponents are
+            // eFS + eFT - 127 and one higher. Intersect 128..380 for the
+            // sum with 1..254 for each input. Signed zero FS is safe too.
+            dynasm!(a; =>entry
+                ; vmovd edx,xmm1; shr edx,23; and edx,255
+                ; dec edx; cmp edx,253; ja =>reject
+                // EDX = eFT - 1. ECX becomes the inclusive upper bound,
+                // EDX the exclusive lower bound for a normal FS.
+                ; mov ecx,379; sub ecx,edx; sub edx,126; js >small_factor
+                ; xor edx,edx; jmp >bounds
+                ; small_factor:; mov ecx,254; neg edx
+                ; bounds:; vmovd xmm2,edx; vpbroadcastd xmm2,xmm2
+                ; vmovd xmm3,ecx; vpbroadcastd xmm3,xmm3
+                ; vpslld xmm4,xmm0,1; vpcmpeqd xmm5,xmm4,xmm5
+                ; vpsrld xmm4,xmm4,24
+                ; vpcmpgtd xmm2,xmm4,xmm2; vpcmpgtd xmm3,xmm4,xmm3
+                ; vpandn xmm2,xmm3,xmm2; vpor xmm2,xmm2,xmm5
+                ; vpxor xmm5,xmm5,xmm5
+                ; .bytes [0xc5u8,0xf8,0x50,0xd2] // vmovmskps edx,xmm2
+                ; and edx,lanes; cmp edx,lanes; jne =>reject
+                ; xor eax,eax; jmp =>resume);
+        }
         for (entry,tail,slow,op,lanes,acc) in self.careful {
             // XMM0 / XMM1 still hold the unflushed sources.
             let accumulate=matches!(op,Fmac::Madd|Fmac::Msub);
@@ -368,7 +408,33 @@ fn accumulate_packed(a:&mut Assembler,op:Fmac) {
     a.extend([0x62u8,0xf1,0x6c,0x78,second,0xc0]);
 }
 
-fn math(deps:&mut Dependencies,a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Label>,exits:&mut Exits,silent:bool,to_acc:bool,backend:MathBackend) {
+// ADDi/ADDAi retain one alignment bit below the larger significand.
+// The guard has excluded denormals and left room for cancellation and carry.
+// XMM5 remains zero for the MAC extraction following the packed add.
+fn align_immediate(a: &mut Assembler) {
+    dynasm!(a
+        ; vpslld xmm2,xmm0,1; vpsrld xmm2,xmm2,24
+        ; vpslld xmm3,xmm1,1; vpsrld xmm3,xmm3,24
+        ; vpsubd xmm2,xmm2,xmm3
+        ; vpabsd xmm3,xmm2; vpsrad xmm2,xmm2,31
+        // Keep mask = all ones << max(abs(delta) - 1, 0).
+        ; vpcmpeqd xmm4,xmm4,xmm4; vpaddd xmm3,xmm3,xmm4
+        ; vpmaxsd xmm3,xmm3,xmm5; vpsllvd xmm4,xmm4,xmm3
+        // If bit 23 was discarded, drop the entire smaller operand.
+        // Its zero sign is immaterial since the larger value is nonzero.
+        ; vpslld xmm3,xmm4,8; vpsrad xmm3,xmm3,31; vpand xmm4,xmm4,xmm3
+        // XMM2 is all ones precisely where FS has the smaller exponent.
+        ; vpandn xmm3,xmm4,xmm2; vpandn xmm0,xmm3,xmm0
+        ; vpor xmm3,xmm4,xmm2; vpand xmm1,xmm1,xmm3);
+}
+
+fn math(deps:&mut Dependencies,a:&mut Assembler,up:Upper,slow:Option<Label>,exits:&mut Exits,silent:bool,backend:MathBackend) {
+    let (op,mask,to_acc) = match up {
+        Upper::Arith{op,dest,acc,..} => (op,dest,acc),
+        Upper::Opmula{..} => (Fmac::Mul,14,true),
+        Upper::Opmsub{..} => (Fmac::Msub,14,false),
+        _ => unreachable!(),
+    };
     if !op.flags() {
         if backend == MathBackend::Avx2 {
             // Signed order reverses only when both inputs are negative,
@@ -403,13 +469,31 @@ fn math(deps:&mut Dependencies,a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Labe
         exits.careful.push((entry,tail,slow,op,lanes,to_acc));
         entry
     } else { slow };
-    guard(a,accumulate,acc);
+    // For a standalone sum, exponent 24 gives a minimum spacing of 2^-126.
+    // Even complete cancellation down to one ULP stays normal. Exponent
+    // 253 leaves room for a carry. Keep the tighter bound for tracked ACC writes.
+    let wide_sum = backend == MathBackend::Avx2 && matches!(op,Fmac::Add|Fmac::Sub) && !to_acc;
+    guard(a,accumulate,acc,wide_sum,backend == MathBackend::Avx2 && exits.mode == FpMode::Swift);
+    let broadcast = backend == MathBackend::Avx2
+        && matches!(up, Upper::Arith { op: Fmac::Mul, src: Src::Bc(_), acc: false, .. });
+    if broadcast {
+        let entry = a.new_dynamic_label();
+        let resume = a.new_dynamic_label();
+        // Only instrumented builds rejoin before the probe on rejection.
+        let reject = if cfg!(feature="vu-fmac") { resume } else { slow };
+        exits.broadcast.push((entry,resume,reject,lanes));
+        dynasm!(a; test eax,lanes*17; jnz =>entry; =>resume);
+    }
+    #[cfg(feature="vu-fmac")]
+    super::census::arithmetic(a,up,false,0,super::encode::Rm::R(1));
     // A full-register write needs no lane mask: the record holds sign
     // bits 0-3 and zero bits 4-7 only, and so does the guard result.
-    if lanes == 15 {
-        dynasm!(a; test eax,eax; jnz =>careful);
-    } else {
-        dynasm!(a; test eax,lanes*17; jnz =>careful);
+    if !broadcast || cfg!(feature="vu-fmac") {
+        if lanes == 15 {
+            dynasm!(a; test eax,eax; jnz =>careful);
+        } else {
+            dynasm!(a; test eax,lanes*17; jnz =>careful);
+        }
     }
     if to_acc && !(accumulate && acc.bounded) {
         dynasm!(a; xor r15d,r15d);
@@ -422,6 +506,9 @@ fn math(deps:&mut Dependencies,a:&mut Assembler,op:Fmac,mask:u8,slow:Option<Labe
         // The caller has already installed round-toward-zero. The guard
         // guarantees that active lanes never need denormals or overflow.
         // Preserve both truncations even on hosts with FMA.
+        if matches!(up, Upper::Arith { op: Fmac::Add, src: Src::I, .. }) {
+            align_immediate(a);
+        }
         match op {
             Fmac::Add => dynasm!(a; vaddps xmm0,xmm0,xmm1),
             Fmac::Sub => dynasm!(a; vsubps xmm0,xmm0,xmm1),
@@ -781,6 +868,8 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
             _ => {}
         }
     }
+    #[cfg(feature="vu-fmac")]
+    super::census::flags(a,lo,false);
     if let Some(offsets) = direct {
         direct_flags(a,lo,offsets);
     } else if clips {
@@ -812,11 +901,9 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
         // its own consumers (above) and the block-end commit.
         land_q(a,wait!=0);
     }
-    // ADDi/ADDAi use nearest rounding on the VU, unlike the block's normal
-    // MXCSR round-toward-zero mode; compute those pairs with the exact VU path.
     let immediate_add = matches!(up, Upper::Arith { op: Fmac::Add, src: Src::I, .. });
     let guarded=matches!(up,Upper::Arith{op,..} if op.flags())
-        && !immediate_add
+        && (!immediate_add || backend == MathBackend::Avx2)
         || matches!(up,Upper::Opmula{..}|Upper::Opmsub{..});
     let slow = (guarded && simd).then(|| a.new_dynamic_label());
     // Each VU1 chain has five counter words after the swift slots. Preserve
@@ -895,7 +982,7 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
             if exits.mode == FpMode::Swift { keep_log(a); }
             (Some(0),0)
         }
-        Upper::Arith{op:Fmac::Add,src:Src::I,acc,dest,fd,..}=>{
+        Upper::Arith{op:Fmac::Add,src:Src::I,acc,dest,fd,..} if backend != MathBackend::Avx2 =>{
             exact(a,pair,Flags::Record);
             ((!acc).then_some(fd),dest)
         }
@@ -910,19 +997,14 @@ pub(super) fn emit(deps:&mut Dependencies,a:&mut Assembler,pair:&MicroPair,backe
                 Src::Bc(c)=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]; pshufd xmm1,xmm1,(c*85) as i8),
                 _=>dynasm!(a; movdqu xmm1,[rbx+vf(ft)]),
             }
-            if simd || !op.flags() {math(deps,a,op,dest,slow,exits,silent,acc,backend);}
+            if simd || !op.flags() {math(deps,a,up,slow,exits,silent,backend);}
             ((!acc).then_some(fd),dest)
         }
         Upper::Opmula{fs,ft}|Upper::Opmsub{fs,ft,..}=>{
             dynasm!(a; movdqu xmm0,[rbx+vf(fs)]; movdqu xmm1,[rbx+vf(ft)]
                 ; pshufd xmm0,xmm0,9; pshufd xmm1,xmm1,18);
-            if let Upper::Opmsub{fd,..}=up {
-                if simd { math(deps,a,Fmac::Msub,14,slow,exits,silent,false,backend); }
-                (Some(fd),14)
-            } else {
-                if simd { math(deps,a,Fmac::Mul,14,slow,exits,silent,true,backend); }
-                (None,14)
-            }
+            if simd { math(deps,a,up,slow,exits,silent,backend); }
+            if let Upper::Opmsub{fd,..}=up { (Some(fd),14) } else { (None,14) }
         }
     };
     if let Some(slow)=slow {

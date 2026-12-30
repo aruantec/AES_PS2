@@ -62,7 +62,7 @@ use aruanps2_ee::{Ee, EeBus, EeRegs, TlbEntry, cause, reg, status};
 
 use crate::bus::Bus;
 use crate::dmac;
-use crate::hle::EeHle;
+use crate::hle::{EeHle, PlainCall};
 use crate::intc;
 
 #[cfg(test)]
@@ -1584,7 +1584,7 @@ impl Kernel {
                 self.next_alarm += 1;
                 self.alarms.push(Alarm {
                     id,
-                    due: cpu.cycles + (a[0] & 0xFFFF).max(1) as u64 * ALARM_LINE_CYCLES,
+                    due: cpu.cycles + (a[0] & 0xFFFF).max(1) as u64 * ALARM_LINE_CYCLES * bus.pace.rate,
                     time: a[0] & 0xFFFF,
                     func: a[1],
                     arg: a[2],
@@ -2372,6 +2372,28 @@ impl EeHle for Kernel {
         // A step begins before `end` and polls once its cycles are over.
         let left = end.min(self.next_poll.saturating_sub(IDLE_CYCLES)).saturating_sub(cpu.cycles);
         (left.div_ceil(IDLE_CYCLES + 1), IDLE_CYCLES as u32)
+    }
+
+    fn plain_call(&self, num: i32, arg: u32, moved: i32) -> Option<PlainCall> {
+        if self.trace || self.irq.is_some() || self.halted.is_some() || self.exec_pending { return None; }
+        let count = || Some(self.semas.get(arg as usize)?.as_ref()?.count.saturating_add(moved));
+        let waited = || self.threads.iter()
+            .any(|(_, t)| t.status & THS_WAIT != 0 && t.wait == TSW_SEMA && t.wait_id == arg);
+        let (result, count) = match num {
+            0x2F => (self.current.unwrap_or(0) as i32, None),
+            0x42 if count()? < i32::MAX && !waited() => (arg as i32, Some(1)),
+            0x44 | 0x45 if count()? > 0 => (arg as i32, Some(-1)),
+            0x45 => (-1, Some(0)),
+            _ => return None,
+        };
+        Some(PlainCall { result, count, cycles: SERVICE_CYCLES, handler: K_SYSTAB + 4 * num as u32 })
+    }
+
+    fn made_plain_calls(&mut self, calls: u64, counts: &[(u32, i32)]) {
+        self.syscalls += calls;
+        for &(id, by) in counts {
+            if let Some(s) = self.sema(id) { s.count += by; }
+        }
     }
 
     // Called before every interpreted instruction: the common cases stay

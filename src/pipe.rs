@@ -776,7 +776,10 @@ impl Pipe {
             engine: Mutex::new(Engine::new()),
         });
         let worker = shared.clone();
-        let thread = std::thread::Builder::new().name("AruanPS2 pipe".into()).spawn(move || work(&worker)).ok()?;
+        let thread = std::thread::Builder::new().name("AruanPS2 pipe".into()).spawn(move || {
+            crate::cores::busy_thread();
+            work(&worker)
+        }).ok()?;
         Some(Pipe {
             on: false,
             out: Out { shared, thread: Some(thread), at: 0, sent: 0, open: None, from: 0, due: 0, ran: (0, 0), alone: None, bound: RING as u64, waited: 0 },

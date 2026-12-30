@@ -139,12 +139,57 @@ impl EeTimer {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How much faster than a real one the machine computes: the EE, the vector
+/// units and the DMAC. The picture, the sound, the IOP and the timers keep
+/// the time of a real machine, here the "base" clock (EE cycles of a real
+/// machine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    pub rate: u64,
+    /// The two clocks when the rate was set.
+    ee: u64,
+    base: u64,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { rate: 1, ee: 0, base: 0 }
+    }
+}
+
+impl Pace {
+    /// The base clock at this EE clock.
+    #[inline]
+    pub fn base(&self, ee: u64) -> u64 {
+        let ran = ee.saturating_sub(self.ee);
+        self.base + if self.rate == 1 { ran } else { ran / self.rate }
+    }
+
+    /// Both clocks as they are now.
+    pub fn at(rate: u64, ee: u64, base: u64) -> Self {
+        Pace { rate, ee, base }
+    }
+
+    /// Another rate from this EE clock on.
+    pub fn turn(&mut self, rate: u64, ee: u64) {
+        *self = Pace { rate, ee, base: self.base(ee) };
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timers {
     pub t: [EeTimer; 4],
     /// Current H-BLANK / V-BLANK levels.
     hblank: bool,
     vblank: bool,
+    /// EE cycles to one of a real machine (`Pace`).
+    pub rate: u64,
+}
+
+impl Default for Timers {
+    fn default() -> Self {
+        Timers { t: Default::default(), hblank: false, vblank: false, rate: 1 }
+    }
 }
 
 impl Timers {
@@ -159,7 +204,7 @@ impl Timers {
         let mut distance = u64::MAX;
         for t in &self.t {
             if t.mode & (CMPE | OVFE) == 0 || !t.counting() { continue; }
-            let Some(div) = t.div_ee() else { continue };
+            let Some(div) = t.div_ee().map(|d| d * self.rate) else { continue };
             let count = t.count & 0xffff;
             let comp = t.comp & 0xffff;
             let ticks = if comp > count { comp - count } else { 0x10000 - count };
@@ -172,6 +217,7 @@ impl Timers {
     /// bit mask of timers (bit n = Tn) requesting an interrupt.
     pub fn advance(&mut self, ee_cycles: u64) -> u32 {
         let mut irq = 0;
+        let rate = self.rate;
         for (i, t) in self.t.iter_mut().enumerate() {
             let Some(div) = t.div_ee() else { continue };
             if !t.counting() {
@@ -179,8 +225,13 @@ impl Timers {
             }
             let total = t.frac + ee_cycles;
             // All EE clock dividers are powers of two.
-            t.frac = total & (div - 1);
-            let ticks = total >> div.trailing_zeros();
+            let ticks = if rate == 1 {
+                t.frac = total & (div - 1);
+                total >> div.trailing_zeros()
+            } else {
+                t.frac = total % (div * rate);
+                total / (div * rate)
+            };
             if ticks != 0 && t.tick(ticks) {
                 irq |= 1 << i;
             }

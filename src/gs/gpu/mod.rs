@@ -37,6 +37,7 @@
 
 mod alphas;
 mod canvas;
+mod columns;
 pub mod present;
 mod phase;
 mod progress;
@@ -130,7 +131,18 @@ fn canvas_src() -> String {
         .replacen("    if (place >> 31u) != 0u {", "    if TEX == 3u {\n        raw = leaf_raw(psm, x, y, j);\n    } else if (place >> 31u) != 0u {", 1);
     format!("enable dual_source_blending;\n{}{out}{}", include_str!("swizzle.wgsl"), include_str!("canvas.wgsl"))
 }
-const PRESENT_SRC: &str = concat!(include_str!("swizzle.wgsl"), include_str!("present.wgsl"));
+
+/// The canvas for draws that read a dithered 16-bit picture (`F_DITHERED`): a
+/// text of its own, so that the pipelines of all others stay what they are.
+fn undithered_src() -> String {
+    let read = "        raw = read_pixel(psm, bp, bw, x, y, j);\n";
+    let out = canvas_src().replacen(read, &format!("{read}        if fb_is16(psm) {{
+            return undithered(psm, bp, bw, raw, x * g_k + j % g_k, y * g_k + j / g_k, g_k) | (expand16(raw) & 0xFF000000u);
+        }}\n"), 1);
+    out + include_str!("dither.wgsl") + "fn plane_word(w: u32, j: u32) -> u32 { return ld(w, j); }\n"
+}
+
+const PRESENT_SRC: &str = concat!(include_str!("swizzle.wgsl"), include_str!("dither.wgsl"), include_str!("present.wgsl"));
 
 /// Byte stride of one op's parameters (uniform dynamic offset).
 const OP_STRIDE: u64 = 256;
@@ -318,6 +330,7 @@ fn load_pipeline_cache(path: &Path, info: &wgpu::AdapterInfo) -> Option<Vec<u8>>
 
 fn store_pipeline_cache(path: &Path, data: &[u8]) {
     let _lock = CacheLock::acquire(path);
+    if std::fs::read(path).is_ok_and(|old| old == data) { return; }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -380,7 +393,7 @@ pub fn forced_software() -> bool {
 }
 
 fn core() -> Result<Arc<Core>, String> {
-    CORE.get_or_init(|| Core::new().map(Arc::new)).clone()
+    CORE.get_or_init(|| Core::new().map(Arc::new).inspect(Core::finish_pipelines)).clone()
 }
 
 /// Creates a window surface for the same device used by the GS renderer.
@@ -704,6 +717,17 @@ impl Core {
             keeping: AtomicBool::new(false),
             pipeline_time: t0.elapsed(),
         })
+    }
+
+    /// Makes the pipelines the start did not wait for on a thread of its own.
+    fn finish_pipelines(self: &Arc<Self>) {
+        if self.canvas.is_none() { return; }
+        let core = self.clone();
+        // Without the thread they are made when they are first asked for.
+        let _ = std::thread::Builder::new().name("aruanps2-gs-pipelines".into()).spawn(move || {
+            if let Some(c) = &core.canvas { c.rest(); }
+            core.keep_pipelines();
+        });
     }
 
     /// Pipelines made while a game runs are there for the next start as well:
@@ -1143,12 +1167,19 @@ impl GsGpu {
         if !ops.is_empty() { self.run_ops(&ops); }
     }
 
+    /// The sample planes of `pages` as the game would see them.
+    fn show(&mut self, pages: record::Pages) {
+        self.promote(pages);
+        let ops = self.rec.show(&pages);
+        if !ops.is_empty() { self.run_ops(&ops); }
+    }
+
     /// Brings native memory up to date after draws at k x.
     fn reduce(&mut self) {
         self.settle(None);
         if !std::mem::take(&mut self.stale) { return; }
-        self.promote(record::Pages::full());
-        self.rec.drawn = Default::default();
+        self.show(record::Pages::full());
+        self.rec.reduced();
         let mut p = [0u32; 16];
         p[15] = self.k * self.k;
         self.run_ops(&[(Kernel::Reduce, p, (1 << 20) / 64)]);
@@ -1392,6 +1423,7 @@ impl GsGpu {
         let consumers = self.rec.residency();
         self.promote(consumers);
         let kk = if k > 1 { k * k } else { 0 };
+        self.rec.join_uploads(kk);
         let op_count = self.rec.ops.len();
         self.stats = (self.rec.stat_batches, self.rec.stat_prims, op_count as u32);
         if op_count == 0 { return; }
@@ -1585,6 +1617,7 @@ impl GsGpu {
         if self.stale {
             // Deferred native uploads must reach plane zero before reduction.
             let mut ops = self.rec.promote(pages);
+            ops.extend(self.rec.show(&pages));
             for span in &runs {
                 let mut p = [0; 16];
                 p[0] = (span.start / 4) as u32;
@@ -1625,7 +1658,7 @@ impl GsGpu {
     #[cfg(test)]
     pub(crate) fn read_pages(&mut self, pages: u64) -> Vec<u32> {
         self.settle(None);
-        self.promote(record::Pages::full());
+        self.show(record::Pages::full());
         let size = him_size(self.k) / 512 * pages;
         let rb = self.core.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gs planes read back"),
@@ -1762,7 +1795,7 @@ impl GsGpu {
                     fb.dbx + (d.dw + l.hu) / (d.magh + 1), fb.dby + (d.dh + l.vu) / (d.magv + 1));
             }
             self.settle(Some(&display));
-            self.promote(display);
+            self.show(display);
         }
         let mut pc = [0u32; 48];
         if stabilize {

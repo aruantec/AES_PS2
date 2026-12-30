@@ -11,6 +11,7 @@ const ACC_REG: u8 = 32;
 #[derive(Default)]
 pub(super) struct Fpu {
     open: bool,
+    mxcsr_saved: bool,
     // XMM3..5. XMM0..2 are available for inputs and the result.
     held: [Option<u8>; 3],
     escapes: Vec<Escape>,
@@ -124,30 +125,52 @@ impl Fpu {
             return None;
         }
         let entry = a.new_dynamic_label();
+        #[cfg(feature = "ee-products")]
+        if matches!(i.raw & 63, 2 | 26 | 28..=31) {
+            // Capture write-through inputs before any destination aliases them.
+            // Preserve the live Win64 volatile registers and recreate the FPR base.
+            let addr = crate::profile::products::record as *const () as i64;
+            dynasm!(a; push rcx; push rdx; push r8; push r9; push r10; sub rsp,80
+                ; vmovups [rsp+32],xmm3; vmovups [rsp+48],xmm4; vmovups [rsp+64],xmm5
+                ; mov r8d,[rcx+ACC]; mov edx,[r11+4*i.rt as i32]; mov ecx,[r11+4*i.rd as i32]
+                ; mov r9d,i.raw as i32; mov rax,QWORD addr; call rax
+                ; vmovups xmm3,[rsp+32]; vmovups xmm4,[rsp+48]; vmovups xmm5,[rsp+64]
+                ; add rsp,80; pop r10; pop r9; pop r8; pop rdx; pop rcx; lea r11,[rcx+FPR]);
+        }
         self.input(a, i.rd, 0, entry);
+        let wide = avx2 && !self.mxcsr_saved;
         if i.rd == i.rt {
-            dynasm!(a; vmovaps xmm1,xmm0);
+            if !wide { dynasm!(a; vmovaps xmm1,xmm0); }
         } else {
             self.input(a, i.rt, 1, entry);
         }
-        if uses_acc(i) { self.input(a, ACC_REG, 2, entry); }
-
-        // MADD and MSUB truncate the product independently of the sum.
+        // input leaves FT doubled in eax with only the exponent adjusted.
+        // Its fraction is all ones iff adding two clears the low 24 bits.
+        // Only then can an exact-power FS lose the final product bit.
+        // Squaring cannot satisfy both conditions.
         let op = i.raw & 63;
-        if matches!(op, 2 | 26 | 28..=31) {
-            // The EE multiplier drops the final guard bit for an exact-power
-            // FS multiplied by an FT with every fraction bit set. Keep this
-            // rare boundary case on the integer helper path.
-            dynasm!(a; vmovd eax,xmm0; and eax,0x007fffff
-                ; jnz >ordinary_product; vmovd eax,xmm0; and eax,0x7f800000
-                ; jz >ordinary_product
-                ; vmovd eax,xmm1; and eax,0x007fffff; cmp eax,0x007fffff
-                ; jne >ordinary_product; jmp =>entry; ordinary_product:);
+        if i.rd != i.rt && matches!(op, 2 | 26 | 28..=31) {
+            dynasm!(a; add eax,2; test eax,0x00ffffff; jnz >ordinary_product
+                ; vmovd eax,xmm0; test eax,0x007fffff; jnz >ordinary_product
+                ; test eax,0x7f800000; jnz =>entry; ordinary_product:);
         }
+        if uses_acc(i) { self.input(a, ACC_REG, 2, entry); }
         if avx2 {
             match op {
                 0 | 24 => dynasm!(a; vaddss xmm0,xmm0,xmm1),
                 1 | 25 => dynasm!(a; vsubss xmm0,xmm0,xmm1),
+                2 | 26 if wide => {
+                    // Two 24-bit significands multiply exactly in binary64. The input
+                    // guards keep nonzero results normal in binary32. Clearing 53 - 24
+                    // low bits makes the final conversion exact in every rounding mode.
+                    dynasm!(a; vcvtss2sd xmm0,xmm0,xmm0);
+                    if i.rd == i.rt {
+                        dynasm!(a; vmulsd xmm0,xmm0,xmm0);
+                    } else {
+                        dynasm!(a; vcvtss2sd xmm1,xmm1,xmm1; vmulsd xmm0,xmm0,xmm1);
+                    }
+                    dynasm!(a; vpsrlq xmm0,xmm0,29; vpsllq xmm0,xmm0,29; vcvtsd2ss xmm0,xmm0,xmm0);
+                }
                 _ => dynasm!(a; vmulss xmm0,xmm0,xmm1),
             }
             if uses_acc(i) {
@@ -181,17 +204,24 @@ impl Fpu {
 
         if !self.open {
             dynasm!(a; lea r11,[rcx+FPR]);
-            if avx2 {
-                dynasm!(a; sub rsp,16; vstmxcsr [rsp]; mov eax,[rsp]
-                    ; or eax,0x7f80; mov [rsp+4],eax; vldmxcsr [rsp+4]);
-            }
+        }
+        let continues = !exit_after && ops.get(1).is_some_and(|next| fast(next, avx2));
+        // Isolated products avoid an MXCSR round trip. Squares also need
+        // just one widening conversion. Once a run has switched to RZ,
+        // keep using the cheaper single-precision instructions.
+        let isolated = !self.open && !continues;
+        let wide_product = matches!(i.op, Op::MulS | Op::MulaS) && (isolated || i.rd == i.rt);
+        if avx2 && !self.mxcsr_saved && !wide_product {
+            dynasm!(a; sub rsp,16; vstmxcsr [rsp]; mov eax,[rsp]
+                ; or eax,0x7f80; mov [rsp+4],eax; vldmxcsr [rsp+4]);
+            self.mxcsr_saved = true;
         }
         let slow = self.calculate(a, i, avx2);
         let dst = output(i);
         if dst == ACC_REG { dynasm!(a; vmovd DWORD [rcx+ACC],xmm0); }
         else { dynasm!(a; vmovd DWORD [r11+4*dst as i32],xmm0); }
 
-        self.open = !exit_after && ops.get(1).is_some_and(|next| fast(next, avx2));
+        self.open = continues;
         if self.open {
             for reg in &mut self.held {
                 if *reg == Some(dst) { *reg = None; }
@@ -217,7 +247,10 @@ impl Fpu {
             dynasm!(a; =>resume);
             self.escapes.push(Escape { entry, resume, raw: i.raw, reload: self.open.then_some(self.held) });
         }
-        if !self.open && avx2 { dynasm!(a; vldmxcsr [rsp]; add rsp,16); }
+        if !self.open && self.mxcsr_saved {
+            dynasm!(a; vldmxcsr [rsp]; add rsp,16);
+            self.mxcsr_saved = false;
+        }
     }
 
     // Keep helper calls and their reloads off the straight-line fast path.
@@ -332,6 +365,59 @@ mod tests {
                         compare_block(&mut cpu, call, &words);
                         assert_eq!((cpu.gpr[11], cpu.gpr[12]), if taken { (0, 0) } else { (1, 2) }, "first {first:08x} middle {middle:08x} last {last:08x} taken {taken}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn product_guard_matches_scalar_at_fraction_boundaries() {
+        let words = [
+            fp(2, 3, 1, 2), fp(26, 0, 1, 2), fp(28, 4, 1, 2),
+            fp(29, 5, 1, 2), fp(2, 6, 2, 2),
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut arena = Arena::default();
+        let block = compile_path(&mut arena, 0x8000_4000, [0x4000; 2], &bytes, Target::Prefix, None).unwrap();
+        assert_eq!(block.words.len(), bytes.len());
+        let code = arena.address(block.code.as_ref().unwrap()).unwrap();
+        // SAFETY: register-only code, with the arena alive throughout.
+        let call: Code = unsafe { std::mem::transmute(code) };
+        let mut cpu = Ee::new();
+        for fs in [0, 0x8000_0000, 0x3f80_0000, 0xc000_0000, 0x3f80_0001] {
+            for ft in [0, 0x3fff_fffe, 0x3fff_ffff, 0xbfff_ffff, 0x4000_0000] {
+                cpu.fpr[1] = fs;
+                cpu.fpr[2] = ft;
+                compare_block(&mut cpu, call, &words);
+            }
+        }
+    }
+
+    #[test]
+    fn multiply_runs_match_scalar_with_host_rounding_up() {
+        for words in [
+            &[fp(2, 1, 1, 2)][..],
+            &[fp(26, 0, 1, 2)],
+            &[fp(2, 3, 1, 1), fp(2, 1, 1, 2), fp(26, 0, 2, 2)],
+        ] {
+            let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            let mut arena = Arena::default();
+            let block = compile_path(&mut arena, 0x8000_4000, [0x4000; 2], &bytes, Target::Prefix, None).unwrap();
+            assert_eq!(block.words.len(), bytes.len());
+            let code = arena.address(block.code.as_ref().unwrap()).unwrap();
+            // SAFETY: register-only block, with the arena alive throughout.
+            let call: Code = unsafe { std::mem::transmute(code) };
+            let mut cpu = Ee::new();
+            let cases = [
+                0, 0x8000_0000, 1, 0x27ff_ffff, 0x2800_0000, 0x57ff_ffff, 0x5800_0000,
+                0x3f80_0000, 0x3fff_ffff, 0x4161_a1d5, 0x4a18_0000, 0x31e5_109e,
+                0x457d_e000, 0x4049_0fd8, 0xb49b_b977, 0xffff_ffff,
+            ];
+            for a in cases {
+                for b in cases {
+                    cpu.fpr[1] = a;
+                    cpu.fpr[2] = b;
+                    compare_block(&mut cpu, call, words);
                 }
             }
         }

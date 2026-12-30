@@ -642,7 +642,19 @@ impl IopKernel {
                         Err(e) => e as u32,
                     }
                 }
-                _ => 0,
+                // The calls of sysmem itself. The size comes before the mode.
+                4 => self.alloc(w(1), w(0), w(2)),
+                // Assumption: the others follow in the order of sysmem.
+                5 => self.free(w(0)) as u32,
+                6 => crate::iop_bus::IOP_RAM_SIZE as u32,
+                7 => self.free_max(),
+                8 => self.free_total(),
+                9 => self.block_top(w(0)),
+                10 => self.block_size(w(0)),
+                _ => {
+                    self.note(format!("iopheap: unknown function {fno:#x}"));
+                    0
+                }
             };
             self.builtin_answer(sid, &h, Self::words(&[r]), Vec::new());
             return;

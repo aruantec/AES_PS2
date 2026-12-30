@@ -1,0 +1,12 @@
+# This patch comes with AruanPS2. You can change it here. Delete the file to
+# get the original back.
+game = SCUS-97472
+title = Shadow of the Colossus (USA)
+
+# The game draws as fast as the console lets it, up to 60 fps, and moves
+# everything by the time that went by. A real console only reaches 15 to 30.
+# With a processor four to six times as fast it stays at 60.
+[60 FPS]
+about = Keeps 60 fps where a real console slows down. The game keeps its speed.
+enabled = yes
+console = 6
